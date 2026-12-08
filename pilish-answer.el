@@ -94,11 +94,8 @@ end of the buffer or the run's return receipt."
         (line-beginning-position)))))
 
 (defun pilish--answer-visible-p (window start)
-  "Return non-nil when START and the tail fit in following WINDOW.
-The current buffer must be WINDOW's buffer."
-  (let ((height (max 1 (window-body-height window))))
-    (< (pilish--count-screen-lines-up-to start (point-max) height window)
-       height)))
+  "Return non-nil when START and the tail fit in following WINDOW."
+  (pilish--window-tail-fits-p window start))
 
 (defun pilish--answer-unmoved-p (window marker)
   "Return non-nil when WINDOW's point is still at landing MARKER."

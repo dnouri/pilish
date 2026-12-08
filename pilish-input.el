@@ -460,10 +460,7 @@ the selected frame to its end."
   (when-let* ((pilish-jump-to-end-on-submit)
               (chat-buf (pilish--get-chat-buffer)))
     (dolist (window (get-buffer-window-list chat-buf nil))
-      (with-selected-window window
-        (goto-char (point-max))
-        (recenter -1))
-      (pilish--release-command-follower window))))
+      (pilish--restore-tail-window window nil))))
 
 (defun pilish--queue-followup-text (chat-buf text)
   "Accept TEXT and enqueue it as a follow-up in CHAT-BUF."

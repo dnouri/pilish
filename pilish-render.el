@@ -919,19 +919,18 @@ CONTENT is ignored - we use what was already streamed."
           (progn
             (setq pilish--in-thinking-block nil)
             (let ((inhibit-read-only t))
-              (pilish--with-scroll-preservation
-                (save-excursion
-                  (if (and pilish--thinking-start-marker
-                           pilish--thinking-marker)
-                      (when (pilish--replace-thinking-region
-                             (pilish--completed-thinking-rendered-text
-                              (pilish--materialize-thinking-raw)))
-                        (goto-char (pilish--thinking-insert-position))
-                        (pilish--ensure-blank-line-separator))
-                    ;; Fallback for malformed event streams that skip thinking_start.
-                    (goto-char (pilish--thinking-insert-position))
-                    (pilish--ensure-blank-line-separator))
-                  (pilish--reset-thinking-state)))))
+              (save-excursion
+                (if (and pilish--thinking-start-marker
+                         pilish--thinking-marker)
+                    (when (pilish--replace-thinking-region
+                           (pilish--completed-thinking-rendered-text
+                            (pilish--materialize-thinking-raw)))
+                      (goto-char (pilish--thinking-insert-position))
+                      (pilish--ensure-blank-line-separator))
+                  ;; Fallback for malformed event streams that skip thinking_start.
+                  (goto-char (pilish--thinking-insert-position))
+                  (pilish--ensure-blank-line-separator))
+                (pilish--reset-thinking-state))))
         (pilish--restore-window-rewrite-states
          buffer
          saved-windows
@@ -3899,9 +3898,9 @@ content clamps to ANCHOR or its surviving row's start."
 
 (defun pilish--argument--repaint-root (block anchor-locator)
   "Repaint BLOCK's header region after an argument fold change.
-ANCHOR-LOCATOR identifies the control that was toggled; every visible
-window's positions map through the rewrite and clamp to the control's
-new position, keeping surviving row positions when feasible."
+ANCHOR-LOCATOR identifies the toggled control; non-following visible
+windows map through the rewrite and clamp to the control's new position
+when feasible, while following windows stay at the tail."
   (let* ((ov (pilish--tool-block-overlay block))
          (start (overlay-start ov))
          (header-end (pilish--tool-block-header-end block))
@@ -3909,8 +3908,6 @@ new position, keeping surviving row positions when feasible."
          (tool-name (overlay-get ov 'pilish-tool-name))
          (old-spans (pilish--argument--locator-spans start old-end))
          (view (pilish--capture-tool-rewrite-view)))
-    (dolist (window (plist-get view :windows))
-      (setf (plist-get window :following) nil))
     (pilish--replace-tool-header
      block (pilish--argument-header-text block tool-name nil))
     (let* ((new-end (marker-position header-end))
@@ -3959,8 +3956,6 @@ Output, diff overlays and markers outside this address span stay in place."
                       (pilish--tool-block-face block))))
              (new-end (+ start (length text)))
              (inhibit-read-only t))
-        (dolist (window (plist-get view :windows))
-          (setf (plist-get window :following) nil))
         (save-excursion
           (delete-region start old-end)
           (goto-char start)
@@ -7646,10 +7641,12 @@ During transcript construction, capture only buffer point."
     (view old-start old-end new-end &optional map-position)
   "Restore VIEW through the tool-body rewrite bounds.
 OLD-START and OLD-END are the old body bounds and NEW-END is its new end.
-Every live window still showing the current buffer gets mapped start and point;
-a window that was following the tail instead gets point at the new buffer end.
-The buffer's own point is mapped too.  Optional MAP-POSITION supplies a
-section-aware old-position to new-position mapping."
+Every live window still showing the current buffer gets mapped start and
+mapped point; a window that was following the tail gets point at the new
+buffer end, or delegates its mapped start to `pilish--restore-tail-window'
+when `scroll-margin' is positive.  The buffer's own point is mapped too.
+Optional MAP-POSITION supplies a section-aware old-position to new-position
+mapping."
   (let ((map-position
          (or map-position
              (lambda (position)
@@ -7662,18 +7659,23 @@ section-aware old-position to new-position mapping."
       (let ((window (plist-get window-state :window)))
         (when (and (window-live-p window)
                    (eq (window-buffer window) (current-buffer)))
-          (set-window-start
-           window
-           (funcall map-position (plist-get window-state :start))
-           t)
-          (set-window-point
-           window
-           (if (plist-get window-state :following)
-               (point-max)
-             (funcall map-position
-                      (plist-get window-state :point))))
-          (when (plist-get window-state :following)
-            (pilish--release-command-follower window)))))))
+          (let ((following (plist-get window-state :following))
+                (start (funcall map-position
+                                (plist-get window-state :start))))
+            (if (and following
+                     (> (buffer-local-value 'scroll-margin
+                                            (window-buffer window))
+                        0))
+                (pilish--restore-tail-window window start)
+              (set-window-start window start t)
+              (set-window-point
+               window
+               (if following
+                   (point-max)
+                 (funcall map-position
+                          (plist-get window-state :point))))
+              (when following
+                (pilish--release-command-follower window)))))))))
 
 (defun pilish--cool-tool-overlay-preserving-view (overlay)
   "Cool completed tool OVERLAY while mapping visible view positions.
@@ -10710,10 +10712,7 @@ nil for positions deleted by the rewrite."
                (point (pilish--resolve-window-rewrite-point
                        window-state map-position)))
           (if (plist-get window-state :tail-p)
-              (progn
-                (goto-char point-max)
-                (recenter -1)
-                (pilish--release-command-follower win))
+              (pilish--restore-tail-window win nil)
             (goto-char point)
             (let* ((body-height (max 1 (window-body-height win)))
                    (saved-start
