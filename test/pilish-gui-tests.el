@@ -19,6 +19,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'pilish-answer-test-common)
 (require 'pilish-gui-test-utils)
 (require 'pilish-test-common)
 
@@ -2305,6 +2306,756 @@ point visible.  The window must read, not follow."
         (should (pilish-gui-test-chat-contains
                  "Scroll line 24 for second turn"))))))
 
+(defun pilish-gui-test--expected-row-height (window)
+  "Return WINDOW's expected canonical row height in pixels from Emacs primitives."
+  (let* ((buf (window-buffer window))
+         (frame (window-frame window))
+         (char-h (frame-char-height frame))
+         (spacing (or (buffer-local-value 'line-spacing buf)
+                      (default-value 'line-spacing)
+                      (frame-parameter frame 'line-spacing))))
+    (max 1 (+ char-h
+              (cond
+               ((and (integerp spacing) (>= spacing 0)) spacing)
+               ((and (floatp spacing) (>= spacing 0))
+                (truncate (+ (* char-h spacing) 0.5)))
+               (t 0))))))
+
+(defun pilish-gui-test--tail-margin-rows (window &optional row-height)
+  "Return WINDOW's expected scroll-margin rows from Emacs primitives.
+Optional ROW-HEIGHT overrides the canonical line pixel height."
+  (let ((sm (buffer-local-value 'scroll-margin (window-buffer window))))
+    (if (<= sm 0)
+        0
+      (let* ((line-h (or row-height
+                         (pilish-gui-test--expected-row-height window)))
+             (rows (/ (window-body-height window t) (max 1 line-h)))
+             (ratio (if (floatp maximum-scroll-margin)
+                        (min 0.5 (max 0.0 maximum-scroll-margin))
+                      0.25)))
+        (max 0 (min sm (/ (1- rows) 2) (truncate (* rows ratio))))))))
+
+(defun pilish-gui-test--call-with-tail-buffer (name margin fn &optional chat-mode)
+  "Run FN in a fresh single-window buffer NAME with scroll-margin MARGIN.
+When CHAT-MODE is non-nil, enable `pilish-chat-mode' first."
+  (let ((scroll-margin margin)
+        (maximum-scroll-margin 0.25)
+        (buf (generate-new-buffer name)))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (when chat-mode
+            (pilish-chat-mode))
+          (redisplay t)
+          (funcall fn (selected-window)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest pilish-gui-test-tail-stays-filled-with-scroll-margin ()
+  "A following chat stays filled after each turn with a `scroll-margin'."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25))
+    (pilish-gui-test-with-fresh-session
+      (:backend fake :fake-scenario "scrolling-text")
+      (pilish-gui-test-ensure-scrollable)
+      (dolist (prompt '("first turn" "second turn" "third turn"))
+        (pilish-gui-test-send prompt)
+        (redisplay t)
+        (let* ((window (pilish-gui-test-chat-window))
+               (body (window-body-height window))
+               (margin (pilish-gui-test--tail-margin-rows window)))
+          (should (> margin 0))
+          (with-current-buffer (window-buffer window)
+            (should (pilish--window-following-p window))
+            (should (= (count-screen-lines (window-start window) (point-max)
+                                           t window)
+                       (- body margin)))))))))
+
+(ert-deftest pilish-gui-test-tail-stays-filled-with-line-spacing-and-scroll-margin ()
+  "A following chat with `line-spacing' stays filled above `scroll-margin'."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25)
+        (width (frame-width))
+        (height (frame-height)))
+    (unwind-protect
+        (progn
+          (set-frame-size nil (max width 80) (max height 39))
+          (sit-for 0.1)
+          (pilish-gui-test-with-fresh-session
+            (:backend fake :fake-scenario "scrolling-text")
+            (let ((window (pilish-gui-test-chat-window)))
+              (with-current-buffer (window-buffer window)
+                (setq-local line-spacing 1))
+              (pilish-gui-test-ensure-scrollable)
+              (redisplay t)
+              (let* ((body-rows (window-body-height window))
+                     (row-h (pilish-gui-test--expected-row-height window))
+                     (visible-rows (/ (window-body-height window t) row-h))
+                     (margin (pilish-gui-test--tail-margin-rows window row-h))
+                     (expected-rows (- visible-rows margin)))
+                (should (= margin scroll-margin))
+                (should (< visible-rows body-rows))
+                (dolist (prompt '("first turn" "second turn" "third turn"))
+                  (pilish-gui-test-send prompt)
+                  (redisplay t)
+                  (with-current-buffer (window-buffer window)
+                    (should (pilish--window-following-p window))
+                    (should (pos-visible-in-window-p (point-max) window))
+                    (should (= expected-rows
+                               (count-screen-lines (window-start window)
+                                                   (point-max) t window)))))))))
+      (set-frame-size nil width height)
+      (sit-for 0.1))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-uses-target-frame-metrics ()
+  "Tail restoration and tail-fit checks use target frame metrics and buffer-local margin."
+  (let ((scroll-margin 0)
+        (maximum-scroll-margin 0.25)
+        (target-frame (selected-frame))
+        target-buffer other-buffer target-window other-frame)
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (setq target-buffer (generate-new-buffer " *pilish-gui-target-frame*")
+                other-buffer (generate-new-buffer " *pilish-gui-other-frame*"))
+          (switch-to-buffer target-buffer)
+          (setq-local scroll-margin 2)
+          (setq target-window (selected-window))
+          (redisplay t)
+          (let* ((body (window-body-height target-window))
+                 (margin (pilish-gui-test--tail-margin-rows target-window))
+                 (expected-rows (- body margin))
+                 (total-lines (max 100 (* 3 body)))
+                 (height-attr (face-attribute 'default :height target-frame))
+                 (base-height (if (integerp height-attr) height-attr 100))
+                 (other-height (max 400 (* base-height (max 4 (1+ (/ body 5))))))
+                 (test-vscroll (min 7 (max 1 (/ (frame-char-height target-frame) 2)))))
+            (should (display-graphic-p target-frame))
+            (should (= margin 2))
+            (dotimes (i total-lines) (insert (format "line %03d\n" i)))
+            (redisplay t)
+            (let* ((saved-point (save-excursion
+                                  (goto-char (point-min))
+                                  (forward-line 10)
+                                  (point)))
+                   (candidate (save-excursion
+                                (goto-char (point-max))
+                                (forward-line (- expected-rows))
+                                (point)))
+                   (narrow-beg (save-excursion
+                                 (goto-char (point-min))
+                                 (forward-line 5)
+                                 (point)))
+                   (narrow-end (save-excursion
+                                 (goto-char (point-max))
+                                 (forward-line -5)
+                                 (point))))
+              (setq other-frame (make-frame '((width . 80) (height . 22))))
+              (select-frame other-frame)
+              (switch-to-buffer other-buffer)
+              (insert "other frame buffer\n")
+              (set-face-attribute 'default other-frame :height other-height)
+              (redisplay t)
+              (should (= scroll-margin 0))
+              (should (> (frame-char-height other-frame)
+                         (frame-char-height target-frame)))
+              (should (< (truncate (* (/ (window-body-height target-window t)
+                                         (frame-char-height other-frame))
+                                      maximum-scroll-margin))
+                         margin))
+              (let ((other-window (selected-window)))
+                (with-current-buffer target-buffer
+                  (save-restriction
+                    (narrow-to-region narrow-beg narrow-end)
+                    (let* ((win-start (save-excursion
+                                        (goto-char (point-min))
+                                        (forward-line 2)
+                                        (point)))
+                           (win-point (save-excursion
+                                        (goto-char (point-min))
+                                        (forward-line 4)
+                                        (point)))
+                           (buf-point (save-excursion
+                                        (goto-char (point-min))
+                                        (forward-line 6)
+                                        (point)))
+                           (fit-start (save-excursion
+                                        (goto-char (point-max))
+                                        (forward-line (- 1 expected-rows))
+                                        (point)))
+                           (overflow-start (save-excursion
+                                             (goto-char (point-max))
+                                             (forward-line (- expected-rows))
+                                             (point)))
+                           saved-vscroll)
+                      (goto-char buf-point)
+                      (set-window-start target-window win-start t)
+                      (set-window-point target-window win-point)
+                      (set-window-vscroll target-window test-vscroll t)
+                      (setq saved-vscroll (window-vscroll target-window t))
+                      (should (buffer-narrowed-p))
+                      (should (> saved-vscroll 0))
+                      (should (= (pilish--screen-line-start
+                                  target-window (point-max))
+                                 (point-max)))
+                      (should (< overflow-start fit-start (point-max)))
+                      (with-current-buffer other-buffer
+                        (goto-char (point-min))
+                        (dolist (case (list (cons fit-start t)
+                                            (cons overflow-start nil)))
+                          (should (eq (not (null (pilish--window-tail-fits-p
+                                                  target-window (car case))))
+                                      (cdr case)))
+                          (should (eq (selected-frame) other-frame))
+                          (should (eq (selected-window) other-window))
+                          (should (eq (current-buffer) other-buffer))
+                          (should (= (point) (point-min)))
+                          (with-current-buffer target-buffer
+                            (should (= (point) buf-point))
+                            (should (= (window-start target-window) win-start))
+                            (should (= (window-point target-window) win-point))
+                            (should (buffer-narrowed-p))
+                            (should (= (point-min) narrow-beg))
+                            (should (= (point-max) narrow-end))
+                            (should (= (window-vscroll target-window t)
+                                       saved-vscroll))))))
+                    (set-window-vscroll target-window 0 t))
+                  (goto-char saved-point))
+                (with-current-buffer other-buffer
+                  (pilish--restore-tail-window target-window candidate)
+                  (should (eq (selected-frame) other-frame))
+                  (should (eq (selected-window) other-window))
+                  (should (eq (current-buffer) other-buffer)))
+                (with-current-buffer target-buffer
+                  (should (= (point) saved-point))
+                  (should (= (window-point target-window) (point-max))))
+                (select-frame target-frame)
+                (select-window target-window)
+                (let ((start-before (window-start target-window)))
+                  (redisplay t)
+                  (with-current-buffer target-buffer
+                    (should (= (window-start target-window) start-before))
+                    (should (pos-visible-in-window-p (point-max) target-window))
+                    (should (= expected-rows
+                               (count-screen-lines (window-start target-window)
+                                                   (point-max) t target-window)))))
+                (select-frame other-frame)
+                (select-window other-window)
+                (with-current-buffer other-buffer
+                  (erase-buffer)
+                  (setq-local line-spacing nil)
+                  (setq-local scroll-margin 2)
+                  (dotimes (i 80) (insert (format "spaced %02d\n" i)))
+                  (set-face-attribute 'default other-frame :height (* base-height 2))
+                  (redisplay t)
+                  (set-frame-parameter other-frame 'line-spacing 0.5)
+                  (redisplay t)
+                  (set-face-attribute 'default other-frame :height base-height)
+                  (goto-char (point-max))
+                  (redisplay t)
+                  (let* ((small-char-h (frame-char-height other-frame))
+                         (frozen-row-h (line-pixel-height))
+                         (naive-row-h (+ small-char-h
+                                         (truncate (+ (* small-char-h 0.5) 0.5))))
+                         (frozen-visible (/ (window-body-height other-window t)
+                                            frozen-row-h))
+                         (frozen-margin (pilish-gui-test--tail-margin-rows
+                                         other-window frozen-row-h))
+                         (frozen-expected (- frozen-visible frozen-margin)))
+                    (should (floatp (frame-parameter other-frame 'line-spacing)))
+                    (should (> frozen-row-h naive-row-h))
+                    (should (> frozen-margin 0))
+                    (pilish--restore-tail-window other-window (point-min))
+                    (let ((start-before (window-start other-window)))
+                      (redisplay t)
+                      (should (= (window-start other-window) start-before))
+                      (should (= (window-point other-window) (point-max)))
+                      (should (pos-visible-in-window-p (point-max) other-window))
+                      (should (= (count-screen-lines (window-start other-window)
+                                                     (point-max) t other-window)
+                                 frozen-expected)))))))))
+      (when (frame-live-p other-frame)
+        (delete-frame other-frame))
+      (when (buffer-live-p other-buffer)
+        (kill-buffer other-buffer))
+      (when (buffer-live-p target-buffer)
+        (kill-buffer target-buffer))
+      (when (frame-live-p target-frame)
+        (select-frame target-frame)))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-tall-nonempty-final-row ()
+  "Tail restoration stays stable and filled with a tall nonempty final row."
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-tall-final*" 2
+   (lambda (window)
+     (let* ((body (window-body-height window))
+            (margin (pilish-gui-test--tail-margin-rows window))
+            (char-h (frame-char-height (window-frame window)))
+            (body-px (window-body-height window t))
+            final-start)
+       (should (= margin scroll-margin))
+       (dotimes (i (max 50 (* 3 body)))
+         (insert (format "line %03d\n" i)))
+       (setq final-start (point))
+       (insert "TALL FINAL LINE")
+       (put-text-property final-start (point) 'face '(:height 4.0))
+       (goto-char (point-max))
+       (redisplay t)
+       (let* ((end-h (cdr (window-text-pixel-size
+                           window final-start (point-max))))
+              (max-y (max 0 (- body-px (* margin char-h) end-h)))
+              (expected-rows (1+ (/ max-y char-h)))
+              (candidate (save-excursion
+                           (goto-char (point-max))
+                           (forward-line (- 1 (- body margin)))
+                           (point))))
+         (should (> end-h (* 2 char-h)))
+         (pilish--restore-tail-window window candidate)
+         (let ((start-before (window-start window)))
+           (redisplay t)
+           (should (pos-visible-in-window-p (point-max) window))
+           (should (= (point-max) (window-point window)))
+           (should (= start-before (window-start window)))
+           (should (>= (count-screen-lines (window-start window)
+                                           (point-max) t window)
+                       (max 2 (1- expected-rows))))))))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-long-line-with-scroll-margin ()
+  "Tail restoration stays stable and filled after a 60,000-character line."
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-long-line*" 2
+   (lambda (window)
+     (setq-local line-spacing 1)
+     (redisplay t)
+     (let* ((body (window-body-height window))
+            (row-h (pilish-gui-test--expected-row-height window))
+            (visible-rows (/ (window-body-height window t) row-h))
+            (margin (pilish-gui-test--tail-margin-rows window row-h))
+            (expected-rows (- visible-rows margin)))
+       (should (> margin 0))
+       (dotimes (i 80) (insert (format "line %03d\n" i)))
+       (insert (make-string 60000 ?x) "\n")
+       (dotimes (i (max 20 (+ body 5)))
+         (insert (format "tail %02d\n" i)))
+       (goto-char (point-max))
+       (redisplay t)
+       (pilish--restore-tail-window window (point-min))
+       (let ((start-before (window-start window)))
+         (redisplay t)
+         (should (pos-visible-in-window-p (point-max) window))
+         (should (= (point-max) (window-point window)))
+         (should (= start-before (window-start window)))
+         (should (= (count-screen-lines (window-start window)
+                                        (point-max) t window)
+                    expected-rows)))))))
+
+(ert-deftest pilish-gui-test-append-tall-row-with-top-scroll-margin ()
+  "Appending after a tall display row stays stable with a top `scroll-margin'."
+  (dolist (kind '(valid-band straddles-band too-tall))
+    (pilish-gui-test--call-with-tail-buffer
+     " *pilish-gui-tall-top-margin*" 4
+     (lambda (window)
+       (let* ((inhibit-read-only t)
+              (body-px (window-body-height window t))
+              (hdr-px (window-header-line-height window))
+              (line-h (pilish-gui-test--expected-row-height window))
+              (margin (pilish-gui-test--tail-margin-rows window line-h))
+              (min-y (* margin line-h))
+              (full-max-y (- body-px line-h))
+              (max-y (- full-max-y min-y))
+              (tall-px
+               (pcase kind
+                 ('valid-band (- max-y (* 2 line-h)))
+                 ('straddles-band (- (+ max-y (/ min-y 2)) line-h))
+                 ('too-tall (+ body-px hdr-px line-h))))
+              tall-start after-tall-start)
+         (should (>= min-y (* 2 line-h)))
+         (dotimes (i 50)
+           (insert (format "line %02d\n" i)))
+         (setq tall-start (point))
+         (insert (propertize
+                  "X" 'display
+                  `(space :width 10 :ascent 100 :height (,tall-px)))
+                 "\n")
+         (setq after-tall-start (point))
+         (goto-char (point-max))
+         (redisplay t)
+         (should (pilish--window-following-p window))
+         (pilish--append-to-chat "last\n")
+         (let* ((end (point-max))
+                (end-bol (pilish--screen-line-start window end))
+                (start-before (window-start window))
+                (tall-y (pilish--pixel-span-height-up-to
+                         window tall-start end-bol (+ body-px hdr-px (* 4 line-h))))
+                (after-y (pilish--pixel-span-height-up-to
+                          window after-tall-start end-bol (1+ body-px))))
+           (should (< after-y min-y))
+           (pcase kind
+             ('valid-band (should (<= min-y tall-y max-y)))
+             ('straddles-band (should (and (> tall-y max-y)
+                                           (<= tall-y full-max-y))))
+             ('too-tall (should (> tall-y (+ body-px hdr-px)))))
+           (redisplay t)
+           (let* ((start-after (window-start window))
+                  (y-top (pilish--pixel-span-height-up-to
+                          window start-after end-bol (1+ body-px))))
+             (should (equal (list kind start-before)
+                            (list kind start-after)))
+             (should (= (window-point window) end))
+             (should (pos-visible-in-window-p end window))
+             (pcase kind
+               ('valid-band
+                (should (<= min-y y-top max-y)))
+               ('straddles-band
+                (should (= start-after tall-start))
+                (should (and (> y-top max-y) (<= y-top full-max-y))))
+               ('too-tall
+                (should (= start-after end-bol))))))))
+     t)))
+
+(ert-deftest pilish-gui-test-restore-tail-window-display-at-end-bol-with-scroll-margin ()
+  "Display properties at `end-bol' must not inflate span measurement."
+  (dolist (kind '(svg space display-string))
+    (pilish-gui-test--call-with-tail-buffer
+     " *pilish-gui-display-end-bol*" 2
+     (lambda (window)
+       (let* ((line-h (pilish-gui-test--expected-row-height window))
+              (body-px (window-body-height window t))
+              (margin (pilish-gui-test--tail-margin-rows window line-h))
+              (margin-px (* margin line-h))
+              (available (- body-px margin-px))
+              (svg-px (min 120 (max (* 4 line-h) (- available (* 6 line-h)))))
+              (space-px (max (1+ (* 6 line-h)) (- available (* 6 line-h))))
+              end-bol)
+         (should (> margin-px 0))
+         (should (> available (* 10 line-h)))
+         (dotimes (i 60)
+           (insert (format "line %02d\n" i)))
+         (setq end-bol (point))
+         (pcase kind
+           ('svg
+            (should (image-type-available-p 'svg))
+            (let ((svg (format "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"%d\"><rect width=\"100\" height=\"%d\" fill=\"red\"/></svg>"
+                               svg-px svg-px)))
+              (insert (propertize " " 'display (create-image svg 'svg t)))))
+           ('space
+            (insert (propertize
+                     "X" 'display
+                     `(space :width 10 :ascent 100 :height (,space-px)))))
+           ('display-string
+            (insert (propertize "X" 'display "FINAL-DISPLAY"))))
+         (goto-char (point-max))
+         (redisplay t)
+         (let* ((end-h (cdr (window-text-pixel-size window end-bol (point-max))))
+                (max-y (max 0 (- body-px margin-px end-h)))
+                (expected-rows (1+ (/ max-y line-h))))
+           (pcase kind
+             ('svg (should (= end-h svg-px)))
+             ('space
+              (should (= end-h space-px))
+              (should (> end-h max-y)))
+             ('display-string (should (>= end-h line-h))))
+           (should (>= expected-rows 6))
+           (pilish--restore-tail-window window (point-min))
+           (let ((start-before (window-start window)))
+             (redisplay t)
+             (should (equal (list kind start-before)
+                            (list kind (window-start window))))
+             (should (= (window-point window) (point-max)))
+             (should (pos-visible-in-window-p (point-max) window))
+             (should (equal (list kind
+                                  (count-screen-lines
+                                   (window-start window) (point-max)
+                                   t window))
+                            (list kind expected-rows)))
+             (pilish--restore-tail-window window start-before)
+             (should (equal (list kind start-before)
+                            (list kind (window-start window)))))))))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-candidate-slack-display-string-with-scroll-margin ()
+  "A display string at candidate START must not inflate prior-row slack measurement."
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-slack-display*" 2
+   (lambda (window)
+     (let* ((line-h (pilish-gui-test--expected-row-height window))
+            (body (window-body-height window))
+            (margin (pilish-gui-test--tail-margin-rows window line-h))
+            (target-rows (- body margin)))
+       (should (= margin scroll-margin))
+       (dotimes (i (max 50 (* 3 body)))
+         (insert (format "line %03d\n" i)))
+       (let* ((end (point-max))
+              (geom (pilish--measure-tail-geometry window))
+              (end-bol (pilish--tail-geometry-end-bol geom))
+              (max-y (pilish--tail-geometry-max-y geom))
+              (cand (save-excursion
+                      (goto-char end-bol)
+                      (forward-line (- 2 target-rows))
+                      (point)))
+              (prev (save-excursion
+                      (goto-char cand)
+                      (forward-line -1)
+                      (point))))
+         (should (= end-bol end))
+         (put-text-property cand (1+ cand) 'display "DISPLAY-AT-START")
+         (redisplay t)
+         (let ((y-top (pilish--pixel-span-height-up-to
+                       window cand end-bol (1+ max-y))))
+           (should (= (- max-y y-top) line-h)))
+         (should (= (pilish--pixel-span-height-up-to
+                     window prev cand (1+ line-h))
+                    line-h))
+         (should-not (pilish--tail-start-keep-p window cand geom))
+         (pilish--restore-tail-window window cand)
+         (let ((start-before (window-start window)))
+           (redisplay t)
+           (should (= start-before (window-start window)))
+           (should (= (window-point window) end))
+           (should (pos-visible-in-window-p end window))
+           (should (= (count-screen-lines (window-start window) end
+                                          t window)
+                      target-rows))))))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-wrapped-final-line-wrap-prefix-with-scroll-margin ()
+  "A wrapped final line with `wrap-prefix' must not add an extra row to span height."
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-wrap-prefix-tail*" 2
+   (lambda (window)
+     (let* ((line-h (pilish-gui-test--expected-row-height window))
+            (body-w (window-body-width window))
+            (body-h (window-body-height window))
+            (margin (pilish-gui-test--tail-margin-rows window line-h))
+            (expected-rows (- body-h margin))
+            (prior-lines 3)
+            span-start end-bol)
+       (should (= margin scroll-margin))
+       (dotimes (i (max 40 (* 2 body-h)))
+         (insert (format "line %03d\n" i)))
+       (setq span-start (save-excursion
+                          (forward-line (- prior-lines))
+                          (point)))
+       (insert (propertize (make-string (+ body-w 20) ?a)
+                           'wrap-prefix ">> "))
+       (goto-char (point-max))
+       (redisplay t)
+       (setq end-bol (pilish--screen-line-start window (point-max)))
+       (should (< (line-beginning-position) end-bol (point-max)))
+       (should (= (pilish--pixel-span-height-up-to
+                   window span-start end-bol (* (+ prior-lines 3) line-h))
+                  (* (1+ prior-lines) line-h)))
+       (pilish--restore-tail-window window (point-min))
+       (let ((start-before (window-start window)))
+         (redisplay t)
+         (should (= start-before (window-start window)))
+         (should (= (window-point window) (point-max)))
+         (should (pos-visible-in-window-p (point-max) window))
+         (should (= (count-screen-lines (window-start window) (point-max)
+                                        t window)
+                    expected-rows)))))))
+
+(ert-deftest pilish-gui-test-window-tail-fits-near-fit-trailing-display-with-scroll-margin ()
+  "A near-fit answer ending in display content must report fitting and preserve state."
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-near-fit-display*" 2
+   (lambda (window)
+     (let* ((body (window-body-height window))
+            (margin (pilish-gui-test--tail-margin-rows window))
+            (target-rows (- body margin))
+            narrow-beg ans-start overflow-start)
+       (should (= margin scroll-margin))
+       (dotimes (i 10)
+         (insert (format "earlier %02d\n" i)))
+       (setq narrow-beg (save-excursion
+                          (goto-char (point-min))
+                          (forward-line 3)
+                          (point)))
+       (setq overflow-start (save-excursion
+                              (forward-line -1)
+                              (point)))
+       (setq ans-start (point))
+       (dotimes (i (1- target-rows))
+         (insert (format "answer %02d\n" i)))
+       (insert (propertize "receipt" 'display "DONE · 1.2s"))
+       (goto-char (point-max))
+       (redisplay t)
+       (save-restriction
+         (narrow-to-region narrow-beg (point-max))
+         (let ((saved-point (point-max))
+               (saved-start (window-start window))
+               (saved-wpt (window-point window)))
+           (goto-char saved-point)
+           (should (pilish--window-tail-fits-p window ans-start))
+           (should (pilish--answer-visible-p window ans-start))
+           (should-not (pilish--window-tail-fits-p window overflow-start))
+           (should-not (pilish--answer-visible-p window overflow-start))
+           (should (buffer-narrowed-p))
+           (should (= (point-min) narrow-beg))
+           (should (= (point-max) saved-point))
+           (should (= (point) saved-point))
+           (should (= (window-start window) saved-start))
+           (should (= (window-point window) saved-wpt))))))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-tall-final-row-multi-row-no-band-with-scroll-margin ()
+  "A tall final row with `0 <= max-y < min-y <= full-max-y' keeps multi-row context."
+  (dolist (kind '(positive-max-y zero-max-y overflow-above))
+    (pilish-gui-test--call-with-tail-buffer
+     " *pilish-gui-tall-final-no-band*" 4
+     (lambda (window)
+       (let* ((line-h (pilish-gui-test--expected-row-height window))
+              (body-px (window-body-height window t))
+              (margin-rows (pilish-gui-test--tail-margin-rows window line-h))
+              (min-y (* margin-rows line-h))
+              (tall-px (pcase kind
+                         ('positive-max-y (- body-px min-y line-h))
+                         ('zero-max-y (- body-px min-y))
+                         ('overflow-above (- body-px min-y))))
+              (tall-above-px (max (1+ (/ min-y 2))
+                                  (- min-y (/ line-h 2))))
+              end-bol)
+         (should (= margin-rows scroll-margin))
+         (should (> tall-px min-y))
+         (dotimes (i 50)
+           (insert (format "line %02d\n" i)))
+         (when (eq kind 'overflow-above)
+           (dotimes (_ 4)
+             (insert (propertize
+                      "M" 'display
+                      `(space :width 10 :ascent 100
+                              :height (,tall-above-px)))
+                     "\n")))
+         (setq end-bol (point))
+         (insert (propertize
+                  "X" 'display
+                  `(space :width 10 :ascent 100 :height (,tall-px))))
+         (goto-char (point-max))
+         (redisplay t)
+         (let* ((end-h (cdr (window-text-pixel-size window end-bol (point-max))))
+                (full-max-y (max 0 (- body-px end-h)))
+                (max-y (max 0 (- full-max-y min-y)))
+                (expected-rows (if (eq kind 'overflow-above)
+                                   1
+                                 (1+ margin-rows))))
+           (should (= end-h tall-px))
+           (pcase kind
+             ('positive-max-y
+              (should (and (> max-y 0) (< max-y min-y) (< min-y full-max-y))))
+             ((or 'zero-max-y 'overflow-above)
+              (should (= max-y 0))
+              (should (= full-max-y min-y))))
+           (pilish--restore-tail-window window (point-min))
+           (let ((start-before (window-start window)))
+             (redisplay t)
+             (let* ((start-after (window-start window))
+                    (rows (count-screen-lines
+                           start-after (point-max) t window))
+                    (y-top (pilish--pixel-span-height-up-to
+                            window start-after end-bol (1+ body-px))))
+               (should (equal (list kind start-before)
+                              (list kind start-after)))
+               (should (= (window-point window) (point-max)))
+               (should (pos-visible-in-window-p (point-max) window))
+               (should (equal (list kind rows)
+                              (list kind expected-rows)))
+               (if (eq kind 'overflow-above)
+                   (should (= start-after end-bol))
+                 (should (<= min-y y-top full-max-y)))
+               (pilish--restore-tail-window window start-after)
+               (should (equal (list kind start-after)
+                              (list kind (window-start window))))))))))))
+
+(ert-deftest pilish-gui-test-restore-tail-window-invisible-prefix-and-overshoot-with-scroll-margin ()
+  "Tail-local alignment normalizes invisible/display prefixes and recovers from overshoot."
+  (dolist (kind '(invisible display-empty))
+    (pilish-gui-test--call-with-tail-buffer
+     " *pilish-gui-invis-prefix*" 2
+     (lambda (window)
+       (dotimes (i 60)
+         (let ((p0 (point)))
+           (insert (format "#### heading %02d\n" i))
+           (pcase kind
+             ('invisible
+              (overlay-put (make-overlay p0 (+ p0 5)) 'invisible t))
+             ('display-empty
+              (put-text-property p0 (+ p0 5) 'display "")))))
+       (goto-char (point-max))
+       (redisplay t)
+       (pilish--restore-tail-window window (point-min))
+       (let ((start (window-start window)))
+         (should (= start (pilish--screen-line-start window start)))
+         (redisplay t)
+         (should (equal (list kind start) (list kind (window-start window))))
+         (should (= (window-point window) (point-max)))
+         (should (pos-visible-in-window-p (point-max) window))
+         (should (pilish--tail-start-keep-p
+                  window start (pilish--measure-tail-geometry window)))
+         (pilish--restore-tail-window window start)
+         (should (= (window-start window) start))))))
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-invis-noband*" 4
+   (lambda (window)
+     (let* ((line-h (pilish-gui-test--expected-row-height window))
+            (margin (pilish-gui-test--tail-margin-rows window line-h))
+            (body-px (window-body-height window t))
+            (tall-px (- body-px (* (1+ margin) line-h)))
+            end-bol)
+       (should (= margin scroll-margin))
+       (dotimes (i 30) (insert (format "line %02d\n" i)))
+       (dotimes (i 12)
+         (let ((p0 (point)))
+           (insert (format "**bold %02d**\n" i))
+           (overlay-put (make-overlay p0 (+ p0 2)) 'invisible t)))
+       (setq end-bol (point))
+       (insert (propertize
+                "X" 'display
+                `(space :width 10 :ascent 100 :height (,tall-px))))
+       (goto-char (point-max))
+       (redisplay t)
+       (pilish--restore-tail-window window (point-min))
+       (let ((start (window-start window)))
+         (should (< start end-bol))
+         (should (= start (pilish--screen-line-start window start)))
+         (redisplay t)
+         (should (= start (window-start window)))
+         (should (= (window-point window) (point-max)))
+         (should (pos-visible-in-window-p (point-max) window))))))
+  (pilish-gui-test--call-with-tail-buffer
+   " *pilish-gui-overshoot*" 2
+   (lambda (window)
+     (let ((orig-pixel-size (symbol-function 'window-text-pixel-size))
+           (probes nil)
+           long-line-start)
+       (dotimes (i 40) (insert (format "head %02d\n" i)))
+       (setq long-line-start (point))
+       (insert (make-string 60000 ?x) "\n")
+       (dotimes (_ 6)
+         (insert (propertize
+                  "T" 'display
+                  '(space :width 10 :ascent 100 :height (90)))
+                 "\n"))
+       (dotimes (i 3) (insert (format "tail %02d\n" i)))
+       (goto-char (point-max))
+       (redisplay t)
+       (cl-letf (((symbol-function 'window-text-pixel-size)
+                  (lambda (win from to &rest rest)
+                    (push from probes)
+                    (apply orig-pixel-size win from to rest))))
+         (pilish--restore-tail-window window nil))
+       (let ((start (window-start window)))
+         (should probes)
+         (should (<= (length probes) 12))
+         (should-not (cl-some (lambda (pos) (< pos long-line-start)) probes))
+         (should (= start (pilish--screen-line-start window start)))
+         (redisplay t)
+         (should (= start (window-start window)))
+         (should (= (window-point window) (point-max)))
+         (should (pos-visible-in-window-p (point-max) window))
+         (should (pilish--tail-start-keep-p
+                  window start (pilish--measure-tail-geometry window)))
+         (pilish--restore-tail-window window start)
+         (should (= (window-start window) start)))))))
+
 (ert-deftest pilish-gui-test-scroll-preserved-tool-use ()
   "Test scroll position is preserved while fake tool output arrives."
   (pilish-gui-test-with-fresh-session
@@ -2358,6 +3109,88 @@ Typing leaves the scrolled-back chat alone; input keeps focus."
          (list :top-line (pilish-gui-test-top-line-number)
                :at-end (pilish-gui-test-at-end-p)
                :input-selected (eq (selected-window) input-window)))))))
+
+(ert-deftest pilish-gui-test-busy-submit-returns-chat-to-end-with-scroll-margin ()
+  "With `pilish-jump-to-end-on-submit', busy \\`C-c C-c' stays filled above margin.
+When a queued follow-up is accepted without an immediate chat append,
+positive buffer-local `scroll-margin' and `line-spacing' must not leave
+`point-max' inside the bottom margin where the next redisplay half fills
+the chat window."
+  (let ((pilish-jump-to-end-on-submit t)
+        (scroll-margin 0)
+        (maximum-scroll-margin 0.25)
+        (long-line-threshold 200)
+        (width (frame-width))
+        (height (frame-height)))
+    (unwind-protect
+        (progn
+          (set-frame-size nil (max width 80) (max height 39))
+          (sit-for 0.1)
+          (pilish-gui-test-with-fresh-session
+            (:backend fake :fake-scenario "prompt-lifecycle"
+                      :fake-extra-args ("--pre-start-delay-ms=3000"))
+            (let* ((chat-buf (plist-get pilish-gui-test--session :chat-buffer))
+                   (input-buf (plist-get pilish-gui-test--session :input-buffer))
+                   (proc (plist-get pilish-gui-test--session :process))
+                   (chat-window (pilish-gui-test-chat-window))
+                   (input-window (pilish-gui-test-input-window)))
+              (select-window input-window)
+              (execute-kbd-macro "first turn")
+              (execute-kbd-macro (kbd "C-c C-c"))
+              (should (pilish-test-wait-until
+                       (lambda ()
+                         (pilish-gui-test-chat-contains "first turn"))
+                       pilish-test-gui-timeout pilish-test-poll-interval proc))
+              (should (eq (buffer-local-value 'pilish--status chat-buf) 'sending))
+              (with-current-buffer chat-buf
+                (setq-local scroll-margin 2)
+                (setq-local line-spacing 1)
+                (let ((inhibit-read-only t)
+                      (body-rows (window-body-height chat-window)))
+                  (goto-char (point-max))
+                  (insert "\n\n")
+                  (dotimes (i 40)
+                    (insert (format "head %02d\n" i)))
+                  (insert (make-string 500 ?x) "\n")
+                  (dotimes (i (max 40 (+ body-rows 15)))
+                    (insert (format "tail %02d\n" i))))
+                (set-window-start chat-window (point-min))
+                (set-window-point chat-window (point-min)))
+              (redisplay t)
+              (should-not (pilish-gui-test-at-end-p))
+              (let* ((body-rows (window-body-height chat-window))
+                     (row-h (pilish-gui-test--expected-row-height chat-window))
+                     (visible-rows (/ (window-body-height chat-window t) row-h))
+                     (margin (pilish-gui-test--tail-margin-rows chat-window row-h))
+                     (expected-rows (- visible-rows margin))
+                     (end-before (with-current-buffer chat-buf (point-max))))
+                (should (= margin 2))
+                (should (< visible-rows body-rows))
+                (select-window input-window)
+                (execute-kbd-macro "queued follow-up")
+                (execute-kbd-macro (kbd "C-c C-c"))
+                (should (eq (selected-window) input-window))
+                (should (string-empty-p (with-current-buffer input-buf
+                                          (buffer-string))))
+                (should (equal (buffer-local-value 'pilish--followup-queue chat-buf)
+                               '("queued follow-up")))
+                (should (eq (buffer-local-value 'pilish--status chat-buf) 'sending))
+                (should (= (with-current-buffer chat-buf (point-max)) end-before))
+                (let ((start-before (window-start chat-window)))
+                  (with-current-buffer chat-buf
+                    (redisplay t)
+                    (should (eq (selected-window) input-window))
+                    (should (= (window-point chat-window) (point-max)))
+                    (should (pos-visible-in-window-p (point-max) chat-window))
+                    (should (equal (list :start (window-start chat-window)
+                                         :rows (count-screen-lines
+                                                (window-start chat-window)
+                                                (point-max) t chat-window))
+                                   (list :start start-before
+                                         :rows expected-rows)))
+                    (should (pilish--window-following-p chat-window))))))))
+      (set-frame-size nil width height)
+      (sit-for 0.1))))
 
 (ert-deftest pilish-gui-test-tool-streaming-preserves-point-after-block ()
   "Tool growth and contraction keep point on text after the block."
@@ -2540,6 +3373,389 @@ Typing leaves the scrolled-back chat alone; input keeps focus."
             (should (= (window-point reader-window) reader-point))))
       (kill-buffer buf))))
 
+(defun pilish-gui-test--call-with-tool-toggle-windows (name margin fn)
+  "Run FN in a two-window chat with a collapsed read tool and scroll-margin MARGIN.
+FN receives (FOLLOWER READER BLOCK READER-START OUTPUT-LINE-3)."
+  (let ((scroll-margin margin)
+        (maximum-scroll-margin 0.25)
+        (pilish-tool-preview-lines 3)
+        (buf (generate-new-buffer name)))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (pilish-chat-mode)
+          (let ((follower (selected-window))
+                (inhibit-read-only t)
+                block overlay reader reader-start output-line-3)
+            (dotimes (index 50)
+              (insert (format "Earlier line %02d\n" index)))
+            (setq block (pilish--display-tool-start
+                         "read" '(:path "/tmp/demo.txt") name))
+            (pilish--display-tool-end
+             "read" '(:path "/tmp/demo.txt")
+             (vector (list :type "text"
+                           :text (mapconcat
+                                  (lambda (index)
+                                    (format "Output line %02d" index))
+                                  (number-sequence 1 5) "\n")))
+             nil nil block)
+            (setq overlay (pilish--tool-block-overlay block))
+            (pilish--append-to-chat "Tail line 01\nTail line 02\n")
+            (save-excursion
+              (goto-char (point-min))
+              (search-forward "Earlier line 46")
+              (setq reader-start (line-beginning-position))
+              (goto-char (overlay-start overlay))
+              (search-forward "Output line 03")
+              (setq output-line-3 (line-beginning-position)))
+            (setq reader (split-window-right))
+            (set-window-buffer reader buf)
+            (set-window-start reader reader-start t)
+            (set-window-point reader output-line-3)
+            (select-window follower)
+            (funcall fn follower reader block reader-start output-line-3)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest pilish-gui-test-tool-toggle-keeps-follower-filled-with-scroll-margin ()
+  "Expanding a tool in a reader keeps a follower filled above `scroll-margin'."
+  (pilish-gui-test--call-with-tool-toggle-windows
+   " *pilish-gui-tool-toggle-scroll-margin*" 2
+   (lambda (follower reader block reader-start output-line-3)
+     (let ((overlay (pilish--tool-block-overlay block)))
+       (redisplay t)
+       (pilish--restore-tail-window follower (point-min))
+       (redisplay t)
+       (let* ((body (window-body-height follower))
+              (margin (pilish-gui-test--tail-margin-rows follower))
+              (expected-rows (- body margin))
+              (pre-start (window-start follower))
+              (button (pilish--find-toggle-button-in-region
+                       (overlay-start overlay) (overlay-end overlay)))
+              (hit (and button
+                        (pilish-gui-test--tool-margin-position
+                         reader (button-start button)))))
+         (should (= margin 2))
+         (should button)
+         (should (equal (button-label button) "… 2 more lines"))
+         (should-not (string-match-p "Output line 05" (buffer-string)))
+         (should (pilish--window-following-p follower))
+         (should (= (window-point follower) (point-max)))
+         (should (pos-visible-in-window-p (point-max) follower))
+         (redisplay t)
+         (should (= (window-start follower) pre-start))
+         (should (= (count-screen-lines (window-start follower) (point-max)
+                                        t follower)
+                    expected-rows))
+         (should-not (pilish--window-following-p reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) output-line-3))
+         (should hit)
+         (execute-kbd-macro (vector 'left-margin (list 'down-mouse-1 hit)
+                                    'left-margin (list 'mouse-1 hit)))
+         (redisplay t)
+         (let ((section-anchor
+                (marker-position (pilish--tool-block-header-end block)))
+               (after-expand-start (window-start follower)))
+           (should (eq (selected-window) follower))
+           (should (string-match-p "Output line 05" (buffer-string)))
+           (should (pilish--window-following-p follower))
+           (should (= (window-point follower) (point-max)))
+           (should (pos-visible-in-window-p (point-max) follower))
+           (redisplay t)
+           (should (= (window-start follower) after-expand-start))
+           (should (= (count-screen-lines (window-start follower) (point-max)
+                                          t follower)
+                      expected-rows))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) section-anchor))
+           (should (eq (get-text-property (window-point reader)
+                                          'pilish-tool-section)
+                       'output))
+           (pilish--append-to-chat "Next streamed line\n")
+           (redisplay t)
+           (let ((after-append-start (window-start follower)))
+             (should (pilish--window-following-p follower))
+             (should (= (window-point follower) (point-max)))
+             (should (pos-visible-in-window-p (point-max) follower))
+             (redisplay t)
+             (should (= (window-start follower) after-append-start))
+             (should (= (count-screen-lines (window-start follower) (point-max)
+                                            t follower)
+                        expected-rows)))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) section-anchor))))))))
+
+(ert-deftest pilish-gui-test-tool-toggle-keeps-mapped-start-with-zero-scroll-margin ()
+  "Expanding a tool in a reader keeps a zero-margin follower's mapped start."
+  (pilish-gui-test--call-with-tool-toggle-windows
+   " *pilish-gui-tool-toggle-zero-margin*" 0
+   (lambda (follower reader block reader-start output-line-3)
+     (let* ((overlay (pilish--tool-block-overlay block))
+            (tail-start (save-excursion
+                          (goto-char (overlay-end overlay))
+                          (search-forward "Tail line 01")
+                          (line-beginning-position))))
+       (set-window-start follower tail-start t)
+       (set-window-point follower (point-max))
+       (redisplay t)
+       (let* ((pre-start (window-start follower))
+              (size-before (point-max))
+              (button (pilish--find-toggle-button-in-region
+                       (overlay-start overlay) (overlay-end overlay)))
+              (hit (and button
+                        (pilish-gui-test--tool-margin-position
+                         reader (button-start button)))))
+         (should (= pre-start tail-start))
+         (should button)
+         (should (equal (button-label button) "… 2 more lines"))
+         (should-not (string-match-p "Output line 05" (buffer-string)))
+         (should (pilish--window-following-p follower))
+         (should (= (window-point follower) (point-max)))
+         (should-not (pilish--window-following-p reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) output-line-3))
+         (should hit)
+         (execute-kbd-macro (vector 'left-margin (list 'down-mouse-1 hit)
+                                    'left-margin (list 'mouse-1 hit)))
+         (redisplay t)
+         (let ((delta (- (point-max) size-before))
+               (section-anchor
+                (marker-position (pilish--tool-block-header-end block))))
+           (should (> delta 0))
+           (should (eq (selected-window) follower))
+           (should (string-match-p "Output line 05" (buffer-string)))
+           (should (pilish--window-following-p follower))
+           (should (= (window-start follower) (+ pre-start delta)))
+           (should (= (window-point follower) (point-max)))
+           (should (pos-visible-in-window-p (point-max) follower))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) section-anchor))
+           (should (eq (get-text-property (window-point reader)
+                                          'pilish-tool-section)
+                       'output))))))))
+
+(defun pilish-gui-test--call-with-argument-toggle-windows (kind fn)
+  "Run FN in a two-window chat with collapsible tool arguments for KIND.
+KIND is `root', `child', or `in-flight'.  FN receives
+\(FOLLOWER READER READER-START ARG-POS)."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25)
+        (buf (generate-new-buffer
+              (format " *pilish-gui-arg-toggle-scroll-margin-%s*" kind))))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (pilish-chat-mode)
+          (let ((follower (selected-window))
+                (inhibit-read-only t)
+                reader reader-start arg-pos)
+            (dotimes (index 50)
+              (insert (format "Earlier line %02d\n" index)))
+            (pcase kind
+              ('in-flight
+               (pilish--handle-display-event
+                '(:type "tool_execution_start" :toolCallId "root" :toolName "custom"
+                  :args (:first "A1\nA2\nA3" :second "B1"))))
+              ('root
+               (pilish--handle-display-event
+                '(:type "tool_execution_start" :toolCallId "root" :toolName "custom"
+                  :args (:first "A1\nA2\nA3" :second "B1")))
+               (pilish--handle-display-event
+                '(:type "tool_execution_end" :toolCallId "root" :toolName "custom"
+                  :result (:content [(:type "text" :text "Output line 01")])))
+               (pilish--append-to-chat "Tail line 01\nTail line 02\n"))
+              ('child
+               (pilish--handle-display-event
+                '(:type "tool_execution_start" :toolCallId "root" :toolName "codemode"
+                  :args (:code "1+1")))
+               (pilish--handle-display-event
+                '(:type "tool_execution_start" :toolCallId "child" :parentToolCallId "root"
+                  :toolName "custom" :args (:first "A1\nA2\nA3" :second "B1")))
+               (pilish--handle-display-event
+                '(:type "tool_execution_end" :toolCallId "child" :parentToolCallId "root"
+                  :toolName "custom"
+                  :result (:content [(:type "text" :text "Child output 01")])))
+               (pilish--handle-display-event
+                '(:type "tool_execution_end" :toolCallId "root" :toolName "codemode"
+                  :result (:content [(:type "text" :text "Parent output 01")])))
+               (pilish--append-to-chat "Tail line 01\nTail line 02\n")))
+            (save-excursion
+              (goto-char (point-min))
+              (search-forward "Earlier line 46")
+              (setq reader-start (line-beginning-position))
+              (search-forward "first=")
+              (setq arg-pos (+ (match-beginning 0) 2)))
+            (setq reader (split-window-right))
+            (set-window-buffer reader buf)
+            (set-window-start reader reader-start t)
+            (set-window-point reader arg-pos)
+            (select-window follower)
+            (redisplay t)
+            (pilish--restore-tail-window follower (point-min))
+            (funcall fn follower reader reader-start arg-pos)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest pilish-gui-test-argument-toggle-keeps-follower-filled-with-scroll-margin ()
+  "Expanding an argument in a reader keeps a follower filled above `scroll-margin'."
+  (dolist (kind '(root child))
+    (pilish-gui-test--call-with-argument-toggle-windows
+     kind
+     (lambda (follower reader reader-start arg-pos)
+       (redisplay t)
+       (let* ((body (window-body-height follower))
+              (margin (pilish-gui-test--tail-margin-rows follower))
+              (expected-rows (- body margin))
+              (pre-start (window-start follower))
+              (expected-locator (if (eq kind 'child)
+                                    '(argument "child" 0)
+                                  '(argument nil 0))))
+         (should (= margin 2))
+         (should-not (string-match-p "A3" (buffer-string)))
+         (should (equal (get-text-property arg-pos 'pilish-argument-locator)
+                        expected-locator))
+         (should (pilish--window-following-p follower))
+         (should (= (window-point follower) (point-max)))
+         (should (pos-visible-in-window-p (point-max) follower))
+         (redisplay t)
+         (should (= (window-start follower) pre-start))
+         (should (= (count-screen-lines (window-start follower) (point-max)
+                                        t follower)
+                    expected-rows))
+         (should-not (pilish--window-following-p reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) arg-pos))
+         (select-window reader)
+         (redisplay t)
+         (should (eq (selected-window) reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) arg-pos))
+         (should (eq (key-binding (kbd "TAB")) #'pilish-toggle-tool-section))
+         (execute-kbd-macro (kbd "TAB"))
+         (let ((after-expand-start (window-start follower))
+               (expected-reader-point
+                (save-excursion
+                  (goto-char (point-min))
+                  (search-forward "first=")
+                  (+ (match-beginning 0) 2))))
+           (should (eq (selected-window) reader))
+           (should (string-match-p "A3" (buffer-string)))
+           (should (pilish--window-following-p follower))
+           (should (= (window-point follower) (point-max)))
+           (redisplay t)
+           (should (pos-visible-in-window-p (point-max) follower))
+           (should (equal (list kind (window-start follower))
+                          (list kind after-expand-start)))
+           (should (equal (list kind (count-screen-lines
+                                      (window-start follower) (point-max)
+                                      t follower))
+                          (list kind expected-rows)))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) expected-reader-point))
+           (should (equal (get-text-property (window-point reader)
+                                             'pilish-argument-locator)
+                          expected-locator))
+           (pilish--append-to-chat "Next streamed line\n")
+           (let ((after-append-start (window-start follower)))
+             (redisplay t)
+             (should (pilish--window-following-p follower))
+             (should (= (window-point follower) (point-max)))
+             (should (pos-visible-in-window-p (point-max) follower))
+             (should (equal (list kind (window-start follower))
+                            (list kind after-append-start)))
+             (should (equal (list kind (count-screen-lines
+                                        (window-start follower) (point-max)
+                                        t follower))
+                            (list kind expected-rows))))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) expected-reader-point))))))))
+
+(ert-deftest pilish-gui-test-argument-toggle-keeps-trailing-newline-follower ()
+  "Toggling an in-flight tool argument preserves a follower on the final newline."
+  (pilish-gui-test--call-with-argument-toggle-windows
+   'in-flight
+   (lambda (follower reader reader-start arg-pos)
+     (let ((block (pilish--tool-block-get "root")))
+       (should block)
+       (should (= (marker-position (pilish--tool-block-header-end block))
+                  (point-max)))
+       (should (eq (char-after (1- (point-max))) ?\n))
+       (set-window-point follower (1- (point-max)))
+       (redisplay t)
+       (let* ((body (window-body-height follower))
+              (margin (pilish-gui-test--tail-margin-rows follower))
+              (expected-rows (- body margin))
+              (pre-start (window-start follower))
+              (expected-locator '(argument nil 0)))
+         (should (= margin 2))
+         (should-not (string-match-p "A3" (buffer-string)))
+         (should (equal (get-text-property arg-pos 'pilish-argument-locator)
+                        expected-locator))
+         (should (= (window-point follower) (1- (point-max))))
+         (should (eq (char-after (window-point follower)) ?\n))
+         (should (pilish--window-following-p follower))
+         (should (pos-visible-in-window-p (point-max) follower))
+         (redisplay t)
+         (should (= (window-start follower) pre-start))
+         (should (= (count-screen-lines (window-start follower) (point-max)
+                                        t follower)
+                    expected-rows))
+         (should-not (pilish--window-following-p reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) arg-pos))
+         (select-window reader)
+         (redisplay t)
+         (should (eq (selected-window) reader))
+         (should (= (window-start reader) reader-start))
+         (should (= (window-point reader) arg-pos))
+         (should (eq (key-binding (kbd "TAB")) #'pilish-toggle-tool-section))
+         (execute-kbd-macro (kbd "TAB"))
+         (let ((after-expand-start (window-start follower))
+               (expected-reader-point
+                (save-excursion
+                  (goto-char (point-min))
+                  (search-forward "first=")
+                  (+ (match-beginning 0) 2))))
+           (should (eq (selected-window) reader))
+           (should (string-match-p "A3" (buffer-string)))
+           (should (pilish--window-following-p follower))
+           (should (= (window-point follower) (point-max)))
+           (redisplay t)
+           (should (pos-visible-in-window-p (point-max) follower))
+           (should (= (window-start follower) after-expand-start))
+           (should (= (count-screen-lines (window-start follower) (point-max)
+                                          t follower)
+                      expected-rows))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) expected-reader-point))
+           (should (equal (get-text-property (window-point reader)
+                                             'pilish-argument-locator)
+                          expected-locator))
+           (pilish--append-to-chat "Next streamed line\n")
+           (let ((after-append-start (window-start follower)))
+             (redisplay t)
+             (should (pilish--window-following-p follower))
+             (should (= (window-point follower) (point-max)))
+             (should (pos-visible-in-window-p (point-max) follower))
+             (should (= (window-start follower) after-append-start))
+             (should (= (count-screen-lines (window-start follower) (point-max)
+                                            t follower)
+                        expected-rows)))
+           (should-not (pilish--window-following-p reader))
+           (should (= (window-start reader) reader-start))
+           (should (= (window-point reader) expected-reader-point))))))))
+
 (ert-deftest pilish-gui-test-scroll-auto-when-at-end ()
   "Test auto-scroll when user is at end across deterministic fake turns.
 Regression: `pilish--display-agent-end' must leave window-point at
@@ -2629,6 +3845,105 @@ turn's window at the end.  The journey runs with and without
         (pilish-gui-test-send "third turn")
         (should (pilish-gui-test-window-point-at-end-p))
         (should (pilish-gui-test-at-end-p)))))))
+
+(defun pilish-gui-test--call-with-margin-answer-turn (rows-over-tail fn)
+  "Run FN after a `scroll-margin' 2 answer sized to tail + ROWS-OVER-TAIL rows.
+FN receives (WINDOW START) in the chat buffer after redisplay."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25))
+    (pilish-answer-test--with-chat
+      (redisplay t)
+      (let* ((body (window-body-height window))
+             (margin (pilish-gui-test--tail-margin-rows window))
+             (receipt-and-eob-rows 3)
+             (expected-rows (+ (- body margin) rows-over-tail))
+             (answer-lines (- expected-rows receipt-and-eob-rows))
+             (start (progn
+                      (should (= margin scroll-margin))
+                      (should (>= answer-lines 1))
+                      (pilish-answer-test--turn answer-lines))))
+        (redisplay t)
+        (should (text-property-any start (point-max) 'pilish-run-receipt t))
+        (should (= (count-screen-lines start (point-max) t window)
+                   expected-rows))
+        (funcall fn window start)))))
+
+(ert-deftest pilish-gui-test-jump-to-answer-near-fit-lands-with-scroll-margin ()
+  "A near-fit answer overflowing the above-margin tail lands on its start."
+  (pilish-gui-test--call-with-margin-answer-turn
+   1
+   (lambda (window start)
+     (should (pos-visible-in-window-p start window))
+     (should (= (window-point window) start))
+     (should (equal (assq window pilish--answer-windows)
+                    (cons window pilish--answer-target)))
+     (should (= (marker-position (cdr (assq window pilish--answer-windows)))
+                start)))))
+
+(ert-deftest pilish-gui-test-jump-to-answer-fitting-companion-keeps-following-with-scroll-margin ()
+  "A one-line-shorter answer fitting above `scroll-margin' keeps following."
+  (pilish-gui-test--call-with-margin-answer-turn
+   0
+   (lambda (window start)
+     (should (pilish--window-following-p window))
+     (should (= (window-point window) (point-max)))
+     (should (pos-visible-in-window-p start window))
+     (should (pos-visible-in-window-p (point-max) window))
+     (should-not (assq window pilish--answer-windows)))))
+
+(ert-deftest pilish-gui-test-jump-to-answer-revived-short-answer-stale-start-keeps-following ()
+  "A revived window with a stale start keeps following a short fitting answer."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25)
+        (other (generate-new-buffer " *pilish-gui-answer-other*")))
+    (unwind-protect
+        (pilish-answer-test--with-chat
+          (should (memq #'pilish--answer-window-buffer-change
+                        window-buffer-change-functions))
+          (redisplay t)
+          (set-window-buffer window other)
+          (redisplay t)
+          (with-current-buffer buffer
+            (let ((start (pilish-answer-test--turn 3)))
+              (should pilish--answer-target)
+              (should-not (assq window pilish--answer-windows))
+              (set-window-buffer window buffer)
+              (set-window-start window (point-min) t)
+              (set-window-point window (point-max))
+              (should-not (pos-visible-in-window-p start window))
+              (redisplay t)
+              (should (pilish--window-following-p window))
+              (should (= (window-point window) (point-max)))
+              (should-not (assq window pilish--answer-windows))
+              (should (pos-visible-in-window-p start window))
+              (should (pos-visible-in-window-p (point-max) window)))))
+      (when (buffer-live-p other)
+        (kill-buffer other)))))
+
+(ert-deftest pilish-gui-test-jump-to-answer-long-answer-with-top-margin-refollows ()
+  "A long answer lands with top `scroll-margin' and re-follows on next turn."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25))
+    (pilish-answer-test--with-chat
+      (redisplay t)
+      (let* ((answer-lines (max 40 (+ (window-body-height window) 10)))
+             (start (pilish-answer-test--turn answer-lines)))
+        (redisplay t)
+        (should (text-property-any start (point-max) 'pilish-run-receipt t))
+        (should (= (window-point window) start))
+        (should (pos-visible-in-window-p start window))
+        (should (<= (window-start window) start))
+        (should (equal (assq window pilish--answer-windows)
+                       (cons window pilish--answer-target)))
+        (should (= (marker-position (cdr (assq window pilish--answer-windows)))
+                   start))
+        (pilish--handle-display-event '(:type "agent_start"))
+        (pilish-answer-test--message "Next turn output")
+        (redisplay t)
+        (should (pilish--window-following-p window))
+        (should (= (window-point window) (point-max)))
+        (should (pos-visible-in-window-p (point-max) window))
+        (should-not pilish--answer-windows)))))
 
 (ert-deftest pilish-gui-test-thinking-initial-whitespace-keeps-point ()
   (let ((buf (get-buffer-create "*pi-gui-thinking-initial-point*")))
@@ -2804,6 +4119,132 @@ logical block and should not start following later streamed output."
               (should (equal (car (split-string (pilish-gui-test--thinking-scroll-hidden-stub) "\n"))
                              (pilish-gui-test--window-current-line context-win))))))
       (kill-buffer buf))))
+
+(ert-deftest pilish-gui-test-thinking-display-toggle-long-line-with-scroll-margin ()
+  "Toggling thinking display keeps a long-line tail filled with `scroll-margin'."
+  (let ((scroll-margin 2)
+        (maximum-scroll-margin 0.25)
+        (buf (generate-new-buffer " *pi-gui-thinking-long-line*")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (pilish-chat-mode)
+          (setq-local line-spacing 1)
+          (redisplay t)
+          (let* ((tail-win (selected-window))
+                 (reader-win (split-window-right))
+                 (body (window-body-height tail-win))
+                 (messages
+                  (vector
+                   (list :role "user"
+                         :content (vector (list :type "text" :text "Question"))
+                         :timestamp 1704067200000)
+                   (list :role "assistant"
+                         :content
+                         (vector
+                          (list :type "text"
+                                :text (pilish-gui-test--thinking-scroll-lines
+                                       "Prelude line" 10))
+                          (list :type "thinking"
+                                :thinking (concat
+                                           (pilish-gui-test--thinking-scroll-lines
+                                            "Thinking detail" 30)
+                                           "\n\nConclusion thought"))
+                          (list :type "text"
+                                :text
+                                (concat
+                                 "\n"
+                                 (pilish-gui-test--thinking-scroll-lines
+                                  "Bridge line" 25)
+                                 "\n"
+                                 (make-string 60000 ?x)
+                                 "\n"
+                                 (pilish-gui-test--thinking-scroll-lines
+                                  "Tail answer line" (max 40 (+ body 10))))))
+                         :timestamp 1704067201000))))
+            (set-window-buffer reader-win buf)
+            (setq pilish--status 'idle
+                  pilish--thinking-display 'visible
+                  pilish--canonical-messages messages)
+            (pilish--display-session-history messages buf)
+            (pilish--fontify-visible-transcript-windows)
+            (redisplay t)
+            (let* ((line-h (pilish-gui-test--expected-row-height tail-win))
+                   (body-px (window-body-height tail-win t))
+                   (visible-rows (/ body-px line-h))
+                   (margin (pilish-gui-test--tail-margin-rows tail-win line-h))
+                   (expected-rows (- visible-rows margin))
+                   reader-start-before
+                   reader-point-before
+                   size-before)
+              (should (= margin scroll-margin))
+              (pilish--restore-tail-window tail-win (point-min))
+              (redisplay t)
+              (should (= (window-point tail-win) (point-max)))
+              (should (pos-visible-in-window-p (point-max) tail-win))
+              (should (= (count-screen-lines (window-start tail-win)
+                                             (point-max) t tail-win)
+                         expected-rows))
+              (with-selected-window reader-win
+                (goto-char (point-min))
+                (should (search-forward "Bridge line 01" nil t))
+                (setq reader-start-before (line-beginning-position))
+                (should (search-forward "Bridge line 08" nil t))
+                (setq reader-point-before (line-beginning-position))
+                (set-window-start reader-win reader-start-before t)
+                (set-window-point reader-win reader-point-before))
+              (redisplay t)
+              (should (= (window-start reader-win) reader-start-before))
+              (should (= (window-point reader-win) reader-point-before))
+              (should (equal "Bridge line 08"
+                             (pilish-gui-test--window-current-line reader-win)))
+              (setq size-before (point-max))
+              (with-selected-window tail-win
+                (pilish-toggle-thinking-display))
+              (let ((tail-start-before (window-start tail-win))
+                    (delta (- (point-max) size-before)))
+                (redisplay t)
+                (should (< delta 0))
+                (let* ((tail-start-after (window-start tail-win))
+                       (tail-rows-after (count-screen-lines
+                                         tail-start-after (point-max)
+                                         t tail-win)))
+                  (should (equal (list :start tail-start-after
+                                       :rows tail-rows-after)
+                                 (list :start tail-start-before
+                                       :rows expected-rows))))
+                (should (= (window-point tail-win) (point-max)))
+                (should (pos-visible-in-window-p (point-max) tail-win))
+                (should (= (window-start reader-win)
+                           (+ reader-start-before delta)))
+                (should (= (window-point reader-win)
+                           (+ reader-point-before delta)))
+                (should (equal "Bridge line 08"
+                               (pilish-gui-test--window-current-line
+                                reader-win))))
+              (with-selected-window tail-win
+                (pilish-toggle-thinking-display))
+              (let ((tail-start-before (window-start tail-win)))
+                (redisplay t)
+                (let* ((tail-start-after (window-start tail-win))
+                       (tail-rows-after (count-screen-lines
+                                         tail-start-after (point-max)
+                                         t tail-win)))
+                  (should (equal (list :start tail-start-after
+                                       :rows tail-rows-after)
+                                 (list :start tail-start-before
+                                       :rows expected-rows))))
+                (should (= (window-point tail-win) (point-max)))
+                (should (pos-visible-in-window-p (point-max) tail-win))
+                (should (= (window-start reader-win) reader-start-before))
+                (should (= (window-point reader-win) reader-point-before))
+                (should (equal "Bridge line 08"
+                               (pilish-gui-test--window-current-line
+                                reader-win)))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
 
 (ert-deftest pilish-gui-test-table-resize-refreshes-hot-tail-only ()
   "Resizing rewraps hot tables only and preserves context below the table."

@@ -3131,26 +3131,316 @@ BODY-HEIGHT and WINDOW select the geometry used for the count."
     (>= (pilish--count-screen-lines-up-to start point-max limit window)
         limit)))
 
+(cl-defstruct (pilish--tail-geometry
+               (:constructor pilish--make-tail-geometry)
+               (:copier nil)
+               (:predicate nil))
+  "Derived pixel geometry for one window's accessible tail."
+  (end-bol nil :read-only t)
+  (line-height nil :read-only t)
+  (min-y nil :read-only t)
+  (full-max-y nil :read-only t)
+  (max-y nil :read-only t))
+
+(defun pilish--screen-line-start (window pos)
+  "Return the start position of the screen line containing POS in WINDOW.
+The current buffer must be WINDOW's buffer."
+  (save-excursion
+    (goto-char pos)
+    (vertical-motion 0 window)
+    (point)))
+
+(defun pilish--step-screen-rows-backward (window pos rows)
+  "Move backward ROWS screen rows from POS in WINDOW and return (POS . MOVED).
+The current buffer must be WINDOW's buffer.  ROWS must be a non-negative
+integer; MOVED is the non-negative row count traversed.  Backward
+`vertical-motion' can stop past leading invisible or display-hidden text;
+normalize back to column 0 when the preceding character carries such a
+property so callers observe canonical starts."
+  (save-excursion
+    (goto-char pos)
+    (let ((actual (vertical-motion (- rows) window)))
+      (when (and (> (point) (point-min))
+                 (or (invisible-p (1- (point)))
+                     (get-char-property (1- (point)) 'display)))
+        (vertical-motion 0 window))
+      (cons (point) (- actual)))))
+
+(defun pilish--window-canonical-line-height (window)
+  "Return WINDOW's canonical line height in pixels.
+Mirrors Emacs's `default_line_pixel_height' using WINDOW's own frame
+and effective `line-spacing', ignoring face remapping."
+  (let* ((frame (window-frame window))
+         (height (frame-char-height frame))
+         (addon
+          (if (or (display-graphic-p frame) (not noninteractive))
+              (let ((val (or (buffer-local-value 'line-spacing
+                                                 (window-buffer window))
+                             (default-value 'line-spacing))))
+                (cond
+                 ((null val)
+                  (let ((param (and (display-graphic-p frame)
+                                    (frame-parameter frame 'line-spacing))))
+                    (cond
+                     ((null param) 0)
+                     ((integerp param) (max 0 param))
+                     (t
+                      ;; Probe a two-byte temporary buffer for float frame
+                      ;; `line-spacing' so frozen spacing after frame font
+                      ;; changes is read directly from Emacs.
+                      (with-temp-buffer
+                        (insert "x\n")
+                        (setq-local line-spacing nil)
+                        (let ((with-frame
+                               (cdr (buffer-text-pixel-size
+                                     (current-buffer) window nil nil))))
+                          (setq-local line-spacing 0)
+                          (let ((without-frame
+                                 (cdr (buffer-text-pixel-size
+                                       (current-buffer) window nil nil))))
+                            (max 0 (- with-frame without-frame)))))))))
+                 ((and (integerp val) (>= val 0)) val)
+                 ((and (floatp val) (>= val 0))
+                  (truncate (+ (* height val) 0.5)))
+                 (t 0)))
+            0)))
+    (max 1 (+ height addon))))
+
+(defun pilish--pixel-span-height-up-to (window start end-bol limit)
+  "Return pixel height of [START, END-BOL) in WINDOW, bounded by LIMIT.
+The current buffer must be WINDOW's buffer.  Return 0 when LIMIT is
+non-positive or START is at or after END-BOL.  A result below LIMIT is
+exact; a result at least LIMIT signals overflow."
+  (if (or (<= limit 0) (<= end-bol start) (<= end-bol (point-min)))
+      0
+    (save-excursion
+      (save-restriction
+        (when (< end-bol (point-max))
+          (narrow-to-region (point-min) end-bol))
+        ;; Pass IGNORE-LINE-AT-END nil: a Y-LIMIT inside a line with t
+        ;; returns the preceding line's Y and under-reports overflow as a
+        ;; fit.  Narrowing to END-BOL makes TO equal ZV so Emacs cannot
+        ;; inspect display properties or wrap-prefixes on the next row.
+        ;; `window-text-pixel-size' starts Y after tab and header lines
+        ;; but compares Y-LIMIT before subtracting them.
+        (let ((y-limit (+ (window-tab-line-height window)
+                          (window-header-line-height window)
+                          limit)))
+          (max 0 (cdr (window-text-pixel-size
+                       window start end-bol nil y-limit nil nil))))))))
+
+(defun pilish--measure-tail-geometry (window &optional end-bol)
+  "Measure derived tail pixel geometry for WINDOW's accessible buffer.
+The current buffer must be WINDOW's buffer.  Optional END-BOL supplies
+the precomputed screen-line start of `point-max' in WINDOW."
+  (let* ((end (point-max))
+         (end-bol (or end-bol (pilish--screen-line-start window end)))
+         (body-px (window-body-height window t))
+         (line-height (pilish--window-canonical-line-height window))
+         (min-y
+          (if (<= scroll-margin 0)
+              0
+            (let* ((lines (/ body-px line-height))
+                   (ratio (if (floatp maximum-scroll-margin)
+                              (min 0.5 (max 0.0 maximum-scroll-margin))
+                            0.25))
+                   ;; Mirrors C's `window_scroll_margin': clip `scroll-margin'
+                   ;; to `maximum-scroll-margin' and less than half of rows.
+                   (rows (max 0 (min scroll-margin
+                                     (/ (1- lines) 2)
+                                     (truncate (* lines ratio))))))
+              (* rows line-height))))
+         (end-h
+          (cond
+           ((not (display-graphic-p (window-frame window)))
+            1)
+           ((= end-bol end)
+            ;; Empty EOB row includes extra `line-spacing'.  Keep
+            ;; `save-excursion' both outside and inside `with-selected-window'
+            ;; so neither buffer point nor WINDOW's point is clobbered.
+            (save-excursion
+              (with-selected-window window
+                (save-excursion
+                  (goto-char end)
+                  (max 1 (line-pixel-height))))))
+           (t
+            ;; Non-empty EOB screen line excludes extra `line-spacing' in
+            ;; C's `partial_line_height'.
+            (let* ((line-spacing 0)
+                   (y-limit (+ (window-tab-line-height window)
+                               (window-header-line-height window)
+                               body-px))
+                   (measured (cdr (window-text-pixel-size
+                                   window end-bol end nil y-limit nil nil))))
+              (if (> measured 0)
+                  measured
+                (window-default-font-height window))))))
+         (full-max-y (max 0 (- body-px end-h)))
+         (max-y (max 0 (- full-max-y min-y))))
+    (pilish--make-tail-geometry
+     :end-bol end-bol
+     :line-height line-height
+     :min-y min-y
+     :full-max-y full-max-y
+     :max-y max-y)))
+
+(defun pilish--window-tail-fits-p (window start)
+  "Return non-nil when START and the buffer end fit in following WINDOW.
+START may be a position or marker.  At zero `scroll-margin', use the
+screen-line count check; at positive `scroll-margin', measure START
+independently of WINDOW's current start while preserving selection,
+point, restriction, and vscroll."
+  (with-current-buffer (window-buffer window)
+    (let ((pos (if (markerp start)
+                   (and (eq (marker-buffer start) (current-buffer))
+                        (marker-position start))
+                 start)))
+      (when (integerp pos)
+        (if (<= scroll-margin 0)
+            (let ((height (max 1 (window-body-height window))))
+              (< (pilish--count-screen-lines-up-to
+                  pos (point-max) height window)
+                 height))
+          (let* ((end-bol (pilish--screen-line-start window (point-max)))
+                 (clamped (max (point-min) pos)))
+            (or (>= clamped end-bol)
+                (let ((vscroll (window-vscroll window t)))
+                  (unwind-protect
+                      (progn
+                        (unless (zerop vscroll)
+                          (set-window-vscroll window 0 t))
+                        (let* ((geometry (pilish--measure-tail-geometry
+                                          window end-bol))
+                               (max-y (pilish--tail-geometry-max-y geometry)))
+                          (<= (pilish--pixel-span-height-up-to
+                               window clamped end-bol (1+ max-y))
+                              max-y)))
+                    (when (and (not (zerop vscroll)) (window-live-p window))
+                      (set-window-vscroll window vscroll t)))))))))))
+
+(defun pilish--tail-start-keep-p (window start geometry)
+  "Return non-nil when candidate START fits WINDOW's tail GEOMETRY.
+The current buffer must be WINDOW's buffer."
+  (let ((end-bol (pilish--tail-geometry-end-bol geometry))
+        (min-y (pilish--tail-geometry-min-y geometry))
+        (max-y (pilish--tail-geometry-max-y geometry)))
+    (when (and (integerp start)
+               (<= (point-min) start end-bol)
+               (= start (pilish--screen-line-start window start)))
+      (let ((y-top (pilish--pixel-span-height-up-to
+                    window start end-bol (1+ max-y))))
+        (cond
+         ((> y-top max-y) nil)
+         ((= start (point-min)) t)
+         ((< y-top min-y) nil)
+         ((= y-top max-y) t)
+         (t
+          (let ((prev (car (pilish--step-screen-rows-backward window start 1))))
+            (or (= prev start)
+                (let* ((slack (- max-y y-top))
+                       (empty-eob-row-p (= end-bol (point-max)))
+                       (max-slack-rows (if empty-eob-row-p 1 2))
+                       (prev-h (max 1 (pilish--pixel-span-height-up-to
+                                       window prev start
+                                       (1+ (/ slack max-slack-rows))))))
+                  (< slack (* max-slack-rows prev-h)))))))))))
+
+(defun pilish--align-tail-start (window geometry)
+  "Return earliest screen-line start in WINDOW fitting GEOMETRY's tail band.
+The current buffer must be WINDOW's buffer."
+  (let ((min-pos (point-min))
+        (end-bol (pilish--tail-geometry-end-bol geometry))
+        (line-h (pilish--tail-geometry-line-height geometry))
+        (min-y (pilish--tail-geometry-min-y geometry))
+        (max-y (pilish--tail-geometry-max-y geometry))
+        (full-max-y (pilish--tail-geometry-full-max-y geometry)))
+    (if (<= end-bol min-pos)
+        end-bol
+      (cl-flet
+          ((walk-back (pos span limit &optional min-span)
+             (let ((best nil) next next-span)
+               (while (and (> pos min-pos)
+                           (< span limit)
+                           (< (setq next
+                                    (car (pilish--step-screen-rows-backward
+                                          window pos 1)))
+                              pos)
+                           (<= (setq next-span
+                                     (pilish--pixel-span-height-up-to
+                                      window next end-bol (1+ limit)))
+                               limit))
+                 (setq pos next span next-span)
+                 (when (and min-span (null best) (>= span min-span))
+                   (setq best pos)))
+               (list pos span best))))
+        (let ((cand end-bol)
+              (span 0)
+              (hi 0)
+              (leaping (> max-y 0)))
+          (while (and leaping (> cand min-pos) (>= (- max-y span) line-h))
+            (let* ((step (pilish--step-screen-rows-backward
+                          window cand (/ (- max-y span) line-h)))
+                   (next (car step)))
+              (if (>= next cand)
+                  (setq leaping nil)
+                (let ((next-span (pilish--pixel-span-height-up-to
+                                  window next end-bol (1+ max-y))))
+                  (if (<= next-span max-y)
+                      (setq cand next span next-span)
+                    (setq leaping nil
+                          hi (cdr step)))))))
+          (while (and (> hi 1) (> cand min-pos))
+            (let* ((half (/ hi 2))
+                   (mid (car (pilish--step-screen-rows-backward
+                              window cand half)))
+                   (mid-span (and (< mid cand)
+                                  (pilish--pixel-span-height-up-to
+                                   window mid end-bol (1+ max-y)))))
+              (if (and mid-span (<= mid-span max-y))
+                  (setq cand mid span mid-span hi (- hi half))
+                (setq hi half))))
+          (pcase-let ((`(,cand ,span _) (walk-back cand span max-y)))
+            (cond
+             ((not (and (> min-y 0) (> cand min-pos) (< span min-y)))
+              cand)
+             ((<= full-max-y 0)
+              end-bol)
+             (t
+              (pcase-let ((`(,pos _ ,best)
+                           (walk-back cand span full-max-y min-y)))
+                (if (= pos min-pos) min-pos (or best end-bol)))))))))))
+
 (defun pilish--restore-tail-window (window start)
   "Restore following WINDOW using mapped candidate START.
-The current buffer must be WINDOW's buffer.  Keep START when it fills the
-window and leaves the end visible; otherwise bottom-align the end.
-Preserve selection and the buffer's point when WINDOW is not selected.
-Return nil."
-  (let ((end (point-max))
-        (body-height (max 1 (window-body-height window))))
-    (save-excursion
-      (with-selected-window window
-        (goto-char end)
-        (if (and (pilish--window-start-fills-window-within-one-row-p
-                  start end body-height window)
-                 (<= (pilish--count-screen-lines-up-to
-                      start end (1+ body-height) window t)
-                     body-height))
-            (set-window-start window start t)
-          (recenter -1))))
-    (set-window-point window end)
-    (pilish--release-command-follower window))
+Keep START when it fills the window and leaves the end visible above
+the bottom scroll margin; otherwise bottom-align the end.  A kept end
+inside the margin would make redisplay recenter, leaving the window
+half empty.  Preserve selection and the buffer's point when WINDOW is
+not selected.  Return nil."
+  (with-current-buffer (window-buffer window)
+    (let ((end (point-max)))
+      (if (<= scroll-margin 0)
+          (let ((body-height (max 1 (window-body-height window))))
+            (save-excursion
+              (with-selected-window window
+                (goto-char end)
+                (if (and (integerp start)
+                         (pilish--window-start-fills-window-within-one-row-p
+                          start end body-height window)
+                         (<= (pilish--count-screen-lines-up-to
+                              start end (1+ body-height) window t)
+                             body-height))
+                    (set-window-start window start t)
+                  (recenter -1)))))
+        (unless (zerop (window-vscroll window t))
+          (set-window-vscroll window 0 t))
+        (let* ((geometry (pilish--measure-tail-geometry window))
+               (target (if (pilish--tail-start-keep-p window start geometry)
+                           start
+                         (pilish--align-tail-start window geometry))))
+          (set-window-start window target t)))
+      (set-window-point window end)
+      (pilish--release-command-follower window)))
   nil)
 
 (defun pilish--release-command-follower (window)

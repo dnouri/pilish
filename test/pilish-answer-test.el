@@ -9,57 +9,8 @@
 
 (require 'ert)
 (require 'pilish)
+(require 'pilish-answer-test-common)
 (require 'pilish-test-common)
-
-(defmacro pilish-answer-test--with-chat (&rest body)
-  "Run BODY in a chat buffer shown in the only window, `window'.
-`pilish-jump-to-answer' is on."
-  (declare (indent 0) (debug t))
-  `(let ((buffer (generate-new-buffer "*pilish-answer-test*"))
-         (pilish-jump-to-answer t))
-     (save-window-excursion
-       (unwind-protect
-           (progn
-             (delete-other-windows)
-             (switch-to-buffer buffer)
-             (pilish-chat-mode)
-             (let ((window (selected-window)))
-               (ignore window)
-               ,@body))
-         (kill-buffer buffer)))))
-
-(defun pilish-answer-test--lines (prefix count)
-  "Return COUNT lines of text, each starting with PREFIX."
-  (mapconcat (lambda (n) (format "%s %d" prefix n))
-             (number-sequence 1 count) "\n"))
-
-(defun pilish-answer-test--message (text)
-  "Stream one assistant message with TEXT."
-  (let ((message `(:role "assistant"
-                   :content [(:type "text" :text ,text)])))
-    (pilish--handle-display-event `(:type "message_start" :message ,message))
-    (pilish-test--send-assistant-message-update
-     '(:type "text_start" :contentIndex 0))
-    (pilish-test--send-assistant-message-update
-     `(:type "text_delta" :contentIndex 0 :delta ,text))
-    (pilish-test--send-assistant-message-update
-     `(:type "text_end" :contentIndex 0 :content ,text))
-    (pilish--handle-display-event `(:type "message_end" :message ,message))
-    message))
-
-(defun pilish-answer-test--turn (answer-lines)
-  "Run a turn with a long first message and an answer of ANSWER-LINES lines.
-Return the start of the answer's first line."
-  (pilish--handle-display-event '(:type "agent_start"))
-  (pilish-answer-test--message (pilish-answer-test--lines "Working" 60))
-  (let ((answer (pilish-answer-test--message
-                 (pilish-answer-test--lines "Answer" answer-lines))))
-    (pilish--handle-display-event `(:type "agent_end" :messages [,answer])))
-  (pilish--handle-display-event '(:type "agent_settled"))
-  (save-excursion
-    (goto-char (point-max))
-    (re-search-backward "^Answer 1$")
-    (point)))
 
 (ert-deftest pilish-answer-test-lands-following-window ()
   "A following window shows the long final answer from its start."
@@ -219,6 +170,32 @@ Return the start of the answer's first line."
             (should-not (buffer-local-value 'pilish-jump-to-answer buffer))
             (should (default-value 'pilish-jump-to-answer)))
         (kill-buffer input)))))
+
+(ert-deftest pilish-answer-test-zero-margin-keeps-legacy-visibility-contract ()
+  "At zero `scroll-margin', `pilish--answer-visible-p' keeps its legacy check."
+  (pilish-answer-test--with-chat
+    (let ((scroll-margin 0)
+          (height (max 1 (window-body-height window)))
+          (inhibit-read-only t))
+      (insert "Answer line\n")
+      (let ((start (point-min))
+            (end (point-max)))
+        (dolist (case `((,(1- height) . t)
+                        (,height . nil)))
+          (let ((reported (car case))
+                (expected (cdr case))
+                calls)
+            (cl-letf (((symbol-function 'window-text-pixel-size)
+                       (lambda (&rest _)
+                         (ert-fail
+                          "Pixel geometry called at zero margin")))
+                      ((symbol-function 'pilish--count-screen-lines-up-to)
+                       (lambda (beg finish limit win &optional count-final)
+                         (push (list beg finish limit win count-final) calls)
+                         reported)))
+              (should (eq (pilish--answer-visible-p window start) expected))
+              (should (equal calls
+                             (list (list start end height window nil)))))))))))
 
 (provide 'pilish-answer-test)
 ;;; pilish-answer-test.el ends here
