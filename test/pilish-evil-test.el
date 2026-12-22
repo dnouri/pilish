@@ -200,6 +200,13 @@ of the suite."
          (goto-char (point-min))
          (search-forward (car case))
          (let ((opening (match-beginning 0)))
+           ;; Emacs 29 can leave outer emphasis visible.  Model the hidden
+           ;; wrapper explicitly, keeping plain links fontified as-is.
+           (when (memq (char-after opening) '(?* ?!))
+             (goto-char opening)
+             (search-forward "[")
+             (with-silent-modifications
+               (put-text-property opening (point) 'invisible 'md-ts--markup)))
            (goto-char (1- opening))
            (dolist (motion '("l" "lh"))
              (execute-kbd-macro motion)
