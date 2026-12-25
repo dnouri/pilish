@@ -1386,18 +1386,26 @@ the first widget row, shows the whole draft and has no empty rows."
   (let ((pilish-input-window-height 'fit)
         (pilish-input-window-max-height 0.5)
         (width (frame-width))
-        (height (frame-height)))
+        (height (frame-height))
+        (default-remapping (default-value 'face-remapping-alist)))
     (unwind-protect
         (progn
           (set-frame-size nil 104 45)
           (sit-for 0.1)
           (pilish-gui-test-with-fresh-session
             (:backend fake :fake-scenario "prompt-lifecycle")
-            (let* ((input-buf (plist-get pilish-gui-test--session :input-buffer))
+            (let* ((chat-buf (plist-get pilish-gui-test--session :chat-buffer))
+                   (input-buf (plist-get pilish-gui-test--session :input-buffer))
                    (proc (plist-get pilish-gui-test--session :process))
                    (input-win (pilish-gui-test-input-window))
                    (chat-win (pilish-gui-test-chat-window))
-                   (progress (mapconcat #'identity (make-list 30 "step") " ")))
+                   (progress (mapconcat #'identity (make-list 30 "step") " "))
+                   (input-remapping
+                    (with-current-buffer input-buf
+                      (face-remap-add-relative
+                       'pilish-extension-widget :slant 'italic)
+                      face-remapping-alist)))
+              (should-not (equal input-remapping default-remapping))
               (cl-labels
                   ((widget (lines)
                      (funcall (process-filter proc) proc
@@ -1419,6 +1427,14 @@ the first widget row, shows the whole draft and has no empty rows."
                      (should (pos-visible-in-window-p
                               (with-current-buffer input-buf (point-max))
                               input-win))
+                     (should (equal (default-value 'face-remapping-alist)
+                                    default-remapping))
+                     (should (equal (buffer-local-value 'face-remapping-alist
+                                                        chat-buf)
+                                    default-remapping))
+                     (should (equal (buffer-local-value 'face-remapping-alist
+                                                        input-buf)
+                                    input-remapping))
                      (pilish-gui-test--large-evidence
                       name
                       (append (list :widget-rows (widget-rows)
@@ -1449,7 +1465,10 @@ the first widget row, shows the whole draft and has no empty rows."
                 (widget nil)
                 (pilish-gui-test--settle-input-fit input-buf)
                 (should (= (window-body-height input-win) 1))
-                (should (= (widget-rows) 0))))))
+                (should (= (widget-rows) 0))
+                (should (equal (default-value 'face-remapping-alist)
+                               default-remapping))))))
+      (setq-default face-remapping-alist default-remapping)
       (set-frame-size nil width height)
       (sit-for 0.1))))
 

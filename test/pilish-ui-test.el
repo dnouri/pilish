@@ -4488,6 +4488,30 @@ to rows of their own."
       (pilish-fit-input-window input-win)
       (should (= (window-total-height input-win) (round (* 0.3 total)))))))
 
+(ert-deftest pilish-test-fit-input-widgets-keep-face-remapping-local ()
+  (let ((default-remapping (default-value 'face-remapping-alist)))
+    (unwind-protect
+        (pilish-test-with-fit-layout t
+          (let ((chat-buf (current-buffer))
+                (input-remapping
+                 (with-current-buffer input-buf
+                   (face-remap-add-relative
+                    'pilish-extension-widget :slant 'italic)
+                   face-remapping-alist)))
+            (should-not (equal input-remapping default-remapping))
+            (pilish--set-extension-widget "k" (list "Plan: 2 of 5"))
+            (pilish-fit-input-window input-win)
+            (should (= (window-body-height input-win) 2))
+            (should (equal (default-value 'face-remapping-alist)
+                           default-remapping))
+            (should (equal (buffer-local-value 'face-remapping-alist chat-buf)
+                           default-remapping))
+            (should (equal (buffer-local-value 'face-remapping-alist input-buf)
+                           input-remapping))
+            (with-temp-buffer
+              (should (equal face-remapping-alist default-remapping)))))
+      (setq-default face-remapping-alist default-remapping))))
+
 (ert-deftest pilish-test-fit-input-stops-at-max-height ()
   "A draft taller than the cap scrolls within the capped window."
   (pilish-test-with-fit-layout nil
