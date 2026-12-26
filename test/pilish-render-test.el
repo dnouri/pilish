@@ -10865,25 +10865,33 @@ no payload at all."
       (should (= tick (buffer-chars-modified-tick)))
       (should (equal-including-properties before (buffer-string))))))
 
+(defvar pilish-test--tool-clock-buffers nil)
+
 (defmacro pilish-test--with-tool-clock (&rest body)
   "Run BODY with local NOW seconds and captured CLOCK-TIMERS and CANCELLED.
 Timers are real timer objects with callable callbacks, but are not activated.
 Tests dispatch the captured callback rather than calling a paint directly."
   (declare (indent 0) (debug t))
-  `(let ((now 100.0) clock-timers cancelled)
+  `(let ((now 100.0) clock-timers cancelled
+         (pilish-test--tool-clock-buffers nil))
      (cl-letf (((symbol-function 'current-time) (lambda () (seconds-to-time now)))
                ((symbol-function 'run-at-time)
                 (lambda (delay repeat function &rest args)
                   (let ((timer (timer-create)))
                     (timer-set-function timer function args)
                     (push (list timer delay repeat) clock-timers)
+                    (push (cons timer (current-buffer)) pilish-test--tool-clock-buffers)
                     timer)))
                ((symbol-function 'cancel-timer) (lambda (timer) (push timer cancelled))))
        ,@body)))
 
 (defun pilish-test--dispatch-tool-clock (timer)
-  "Dispatch TIMER's captured callback, including its original identity."
-  (apply (timer--function timer) (timer--args timer)))
+  (let ((buffer (cdr (assq timer pilish-test--tool-clock-buffers))))
+    (if (buffer-live-p buffer)
+        (save-window-excursion
+          (set-window-buffer (selected-window) buffer)
+          (apply (timer--function timer) (timer--args timer)))
+      (apply (timer--function timer) (timer--args timer)))))
 
 (defun pilish-test--tool-duration-text (block)
   "Return just BLOCK's owned duration text, or nil without a suffix."
@@ -11460,7 +11468,7 @@ suppressing every modification hook."
       (pilish-test--hover-tool-start "old")
       (let ((timer pilish--tool-time-timer))
         (cl-letf (((symbol-function 'pilish--schedule-tool-times)
-                   (lambda () (ert-fail "Replay scheduled a live clock"))))
+                   (lambda (&optional _delay) (ert-fail "Replay scheduled a live clock"))))
           (pilish--display-session-history
            [(:role "assistant" :content [(:type "toolCall" :id "saved" :name "bash" :arguments (:command "saved"))])
             (:role "toolResult" :toolCallId "saved" :toolName "bash" :durationMs 1234 :content [])]))
@@ -11472,6 +11480,93 @@ suppressing every modification hook."
         (let ((before (buffer-string)))
           (pilish-test--dispatch-tool-clock timer)
           (should (equal-including-properties before (buffer-string))))))))
+
+(ert-deftest pilish-test-tool-duration-live-hidden-tick-skips-edits-and-keeps-heartbeat ()
+  (pilish-test--with-tool-clock
+    (with-temp-buffer
+      (pilish-chat-mode)
+      (should-not (get-buffer-window (current-buffer) t))
+      (pilish-test--hover-tool-start "A")
+      (let* ((block (pilish--tool-block-get "A"))
+             (initial pilish--tool-time-timer)
+             (before (buffer-string))
+             (tick (buffer-chars-modified-tick))
+             (changes 0)
+             (after-change-functions
+              (cons (lambda (&rest _) (cl-incf changes)) after-change-functions)))
+        (setq now 109)
+        (apply (timer--function initial) (timer--args initial))
+        (should (zerop changes))
+        (should (= tick (buffer-chars-modified-tick)))
+        (should (equal (pilish-test--tool-duration-text block) "Elapsed 0s"))
+        (should (equal-including-properties before (buffer-string)))
+        (should (equal pilish--running-tool-blocks (list block)))
+        (should (timerp pilish--tool-time-timer))
+        (should-not (eq pilish--tool-time-timer initial))
+        (should (equal (cdar clock-timers) '(1 nil)))
+        (pilish--cancel-tool-times)))))
+
+(ert-deftest pilish-test-tool-duration-live-hidden-display-hook-catches-up-and-ignores-stale-timer ()
+  (pilish-test--with-tool-clock
+    (with-temp-buffer
+      (pilish-chat-mode)
+      (should-not (get-buffer-window (current-buffer) t))
+      (pilish-test--hover-tool-start "A")
+      (let* ((block (pilish--tool-block-get "A"))
+             (initial pilish--tool-time-timer))
+        (setq now 109)
+        (apply (timer--function initial) (timer--args initial))
+        (let ((heartbeat pilish--tool-time-timer)
+              (changes 0))
+          (setq now 115)
+          (save-window-excursion
+            (set-window-buffer (selected-window) (current-buffer))
+            (let ((after-change-functions
+                   (cons (lambda (&rest _) (cl-incf changes)) after-change-functions)))
+              (pilish--flush-tool-updates-on-display (selected-window)))
+            (should (zerop changes))
+            (should (equal (pilish-test--tool-duration-text block) "Elapsed 0s"))
+            (should (memq heartbeat cancelled))
+            (should (timerp pilish--tool-time-timer))
+            (should-not (eq pilish--tool-time-timer heartbeat))
+            (should (equal (cdar clock-timers) '(0 nil)))
+            (let ((catchup pilish--tool-time-timer)
+                  (before (buffer-string)))
+              (pilish--schedule-tool-times)
+              (should (eq pilish--tool-time-timer catchup))
+              (apply (timer--function heartbeat) (timer--args heartbeat))
+              (should (eq pilish--tool-time-timer catchup))
+              (should (equal-including-properties before (buffer-string)))
+              (apply (timer--function catchup) (timer--args catchup))
+              (should (equal (pilish-test--tool-duration-text block) "Elapsed 15s"))
+              (should (timerp pilish--tool-time-timer))
+              (should-not (eq pilish--tool-time-timer catchup))
+              (should (equal (cdar clock-timers) '(1 nil))))
+            (pilish--cancel-tool-times)
+            (pilish--flush-tool-updates-on-display (selected-window))
+            (should-not pilish--tool-time-timer)))))))
+
+(ert-deftest pilish-test-tool-duration-live-hidden-recovers-on-next-heartbeat-without-display-hook ()
+  (pilish-test--with-tool-clock
+    (with-temp-buffer
+      (pilish-chat-mode)
+      (should-not (get-buffer-window (current-buffer) t))
+      (pilish-test--hover-tool-start "A")
+      (let ((block (pilish--tool-block-get "A")))
+        (setq now 105)
+        (apply (timer--function pilish--tool-time-timer)
+               (timer--args pilish--tool-time-timer))
+        (should (equal (pilish-test--tool-duration-text block) "Elapsed 0s"))
+        (let ((heartbeat pilish--tool-time-timer))
+          (setq now 112)
+          (save-window-excursion
+            (set-window-buffer (selected-window) (current-buffer))
+            (apply (timer--function heartbeat) (timer--args heartbeat)))
+          (should (equal (pilish-test--tool-duration-text block) "Elapsed 12s"))
+          (should (timerp pilish--tool-time-timer))
+          (should-not (eq pilish--tool-time-timer heartbeat))
+          (should (equal (cdar clock-timers) '(1 nil))))
+        (pilish--cancel-tool-times)))))
 
 ;;; Run Return Receipts
 

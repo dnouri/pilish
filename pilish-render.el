@@ -6193,12 +6193,13 @@ schedules their paint when a window shows the chat again."
         (setq pilish--tool-update-flush-timer nil)))))
 
 (defun pilish--flush-tool-updates-on-display (window)
-  "Schedule an immediate paint of previews held while WINDOW's chat was hidden.
+  "Schedule immediate paint of previews and live clocks for WINDOW's chat.
 Buffer-local `window-buffer-change-functions' entry of chat buffers."
   (with-current-buffer (window-buffer window)
     (when (and pilish--pending-tool-updates
                (not pilish--tool-update-flush-timer))
-      (pilish--schedule-tool-update-flush 0))))
+      (pilish--schedule-tool-update-flush 0))
+    (pilish--schedule-tool-times 0)))
 
 (defun pilish--setup-tool-update-display ()
   "Paint previews held while the current chat was hidden once it is shown."
@@ -6914,12 +6915,18 @@ local seconds and never supply a missing final measurement."
          (pilish--timed-tool-name-p (overlay-get overlay 'pilish-tool-name))
          (pilish--running-tool-time-p (pilish--tool-block-timing block)))))
 
-(defun pilish--schedule-tool-times ()
-  "Arm one one-second callback while this transcript has running owners."
-  (when (and pilish--running-tool-blocks (not pilish--tool-time-timer))
-    (let ((buffer (current-buffer)) timer)
-      (setq timer (run-at-time 1 nil (lambda () (pilish--tick-tool-times buffer timer))))
-      (setq pilish--tool-time-timer timer))))
+(defun pilish--schedule-tool-times (&optional delay)
+  "Arm one duration callback after DELAY seconds while running owners remain."
+  (when pilish--running-tool-blocks
+    (let* ((delay (or delay 1))
+           (immediate (zerop delay)))
+      (when (or immediate (not pilish--tool-time-timer))
+        (when-let* ((old pilish--tool-time-timer))
+          (setq pilish--tool-time-timer nil)
+          (when (timerp old) (cancel-timer old)))
+        (let ((buffer (current-buffer)) timer)
+          (setq timer (run-at-time delay nil (lambda () (pilish--tick-tool-times buffer timer))))
+          (setq pilish--tool-time-timer timer))))))
 
 (defun pilish--unschedule-tool-time (block)
   "Remove only BLOCK from scheduling before terminal rendering can fail."
@@ -6934,7 +6941,7 @@ local seconds and never supply a missing final measurement."
 Prune detached and terminal roots, then rearm only for eligible running roots.
 A root whose footer refresh fails is quarantined: its estimate retires
 quietly, one warning reports the failure, and healthy roots keep ticking.
-Duration footers always refresh.  Structured subagent previews repaint
+Visible duration footers always refresh.  Structured subagent previews repaint
 their ages only when the user is not typing; typing wins here too.
 Other output selection, images, and cooling are not part of a tick."
   (when (buffer-live-p buffer)
@@ -6943,20 +6950,21 @@ Other output selection, images, and cooling are not part of a tick."
         (setq pilish--tool-time-timer nil)
         (let ((blocks pilish--running-tool-blocks))
           (setq pilish--running-tool-blocks (seq-filter #'pilish--running-tool-clock-p blocks))
-          (dolist (block blocks)
-            (condition-case-unless-debug err
-                (progn
-                  (pilish--refresh-tool-duration block)
-                  (when (and (pilish--running-tool-clock-p block)
-                             (not (pilish--tool-block-compound-p block))
-                             (not (input-pending-p))
-                             (pilish--subagent-run-view-p
-                              (pilish--tool-update-run-view (pilish--tool-block-result block))))
-                    (pilish--display-tool-update (pilish--tool-block-result block) block t)))
-              (error
-               (pilish--unschedule-tool-time block)
-               (pilish--tool-block-retire-running-time block)
-               (pilish--warn-tool-time-quarantined block err))))
+          (when (get-buffer-window buffer t)
+            (dolist (block blocks)
+              (condition-case-unless-debug err
+                  (progn
+                    (pilish--refresh-tool-duration block)
+                    (when (and (pilish--running-tool-clock-p block)
+                               (not (pilish--tool-block-compound-p block))
+                               (not (input-pending-p))
+                               (pilish--subagent-run-view-p
+                                (pilish--tool-update-run-view (pilish--tool-block-result block))))
+                      (pilish--display-tool-update (pilish--tool-block-result block) block t)))
+                (error
+                 (pilish--unschedule-tool-time block)
+                 (pilish--tool-block-retire-running-time block)
+                 (pilish--warn-tool-time-quarantined block err)))))
           (pilish--schedule-tool-times))))))
 
 (defun pilish--warn-tool-time-quarantined (block error-data)
