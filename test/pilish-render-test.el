@@ -15180,6 +15180,70 @@ INPUT is returned by `read-shell-command', or signals `quit' when it is
         (should (equal kill-ring-yank-pointer kill-ring))
         (should (member (format "Pi: Copied %s" (cdr case)) messages))))))
 
+(ert-deftest pilish-test-copy-file-path-hidden-link-opening ()
+  "Only copy treats a hidden opening bracket as the start of the label."
+  (with-temp-buffer
+    (pilish-chat-mode)
+    (let ((inhibit-read-only t))
+      (insert "See [`notes`](/tmp/notes.md) here."))
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward "[")
+    (backward-char)
+    (let ((opening (point))
+          (kill-ring nil)
+          (kill-ring-yank-pointer nil))
+      (should (invisible-p opening))
+      (should (invisible-p (1+ opening)))
+      (should-not (pilish--file-target-at-point))
+      (pilish-copy-file-path)
+      (should (= (point) opening))
+      (should (equal (car kill-ring) "/tmp/notes.md"))
+      (search-forward "]")
+      (backward-char)
+      (should (invisible-p (point)))
+      (should-error (pilish-copy-file-path) :type 'user-error)
+      (md-ts-toggle-hide-markup)
+      (font-lock-ensure)
+      (goto-char opening)
+      (should-not (invisible-p opening))
+      (should-error (pilish-copy-file-path) :type 'user-error))))
+
+(ert-deftest pilish-test-copy-file-path-hidden-formatted-link-prefix ()
+  "Hidden label prefixes copy the enclosing link, not a nested image."
+  (dolist (case '(("[![Alt](images/inner.png)](docs/outer.md)" "Alt"
+                   "/tmp/project/docs/outer.md")
+                  ("[~~old~~](/tmp/a.md)" "old" "/tmp/a.md")
+                  ("[**bold**](https://example.org)" "bold" "https://example.org")))
+    (with-temp-buffer
+      (pilish-chat-mode)
+      (pilish--set-chat-session-identity "/tmp/project/")
+      (let ((inhibit-read-only t)) (insert "See " (car case) " here."))
+      (font-lock-ensure)
+      (goto-char (point-min))
+      (search-forward "See ")
+      (let ((opening (point))
+            (kill-ring nil)
+            (kill-ring-yank-pointer nil))
+        (search-forward (cadr case))
+        (should-not (invisible-p (match-beginning 0)))
+        (goto-char opening)
+        (should (invisible-p opening))
+        (pilish-copy-file-path)
+        (should (= (point) opening))
+        (should (equal (car kill-ring) (caddr case)))))))
+
+(ert-deftest pilish-test-copy-file-path-hidden-empty-link-no-spill ()
+  "An empty label cannot borrow the next link's visible text."
+  (with-temp-buffer
+    (pilish-chat-mode)
+    (let ((inhibit-read-only t)) (insert "See [](/tmp/a.md)[next](/tmp/b.md)."))
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward "See ")
+    (should (invisible-p (point)))
+    (should-error (pilish-copy-file-path) :type 'user-error)))
+
 (ert-deftest pilish-test-copy-file-path-url-keeps-verbatim-text ()
   "Copied URLs keep percent escapes and drop only Markdown syntax."
   (with-temp-buffer

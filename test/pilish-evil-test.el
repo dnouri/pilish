@@ -177,6 +177,47 @@ of the suite."
      (should (eq (lookup-key map "q") #'pilish-evil-close-input))
      (should (eq (lookup-key map "?") #'pilish-menu)))))
 
+(ert-deftest pilish-evil-test-copy-file-path-first-visible-character ()
+  "Motion onto the first displayed link character lets `w' copy its target."
+  (pilish-evil-test--with-evil
+   (pilish-evil-setup)
+   (save-window-excursion
+     (with-temp-buffer
+       (switch-to-buffer (current-buffer))
+       (pilish-chat-mode)
+       (evil-local-mode 1)
+       (evil-motion-state)
+       (pilish--set-chat-session-identity "/tmp/project/")
+       (let ((inhibit-read-only t))
+         (insert "See [repo](https://example.org) and [notes](/tmp/a.md).\n"
+                 "See **[bold](https://example.org/bold)**.\n"
+                 "See ![Logo](images/logo.png)."))
+       (font-lock-ensure)
+       (dolist (case '(("[repo" . "https://example.org")
+                       ("[notes" . "/tmp/a.md")
+                       ("**[bold" . "https://example.org/bold")
+                       ("![Logo" . "/tmp/project/images/logo.png")))
+         (goto-char (point-min))
+         (search-forward (car case))
+         (let ((opening (match-beginning 0)))
+           ;; Emacs 29 can leave outer emphasis visible.  Model the hidden
+           ;; wrapper explicitly, keeping plain links fontified as-is.
+           (when (memq (char-after opening) '(?* ?!))
+             (goto-char opening)
+             (search-forward "[")
+             (with-silent-modifications
+               (put-text-property opening (point) 'invisible 'md-ts--markup)))
+           (goto-char (1- opening))
+           (dolist (motion '("l" "lh"))
+             (execute-kbd-macro motion)
+             (should (= (point) opening))
+             (should (invisible-p (point)))
+             (let ((kill-ring nil)
+                   (kill-ring-yank-pointer nil))
+               (execute-kbd-macro "w")
+               (should (equal (car kill-ring) (cdr case)))
+               (should (= (point) opening))))))))))
+
 (ert-deftest pilish-evil-test-copy-raw-markdown-default ()
   "Setup copies raw markdown buffer-locally in chat buffers by default."
   (pilish-evil-test--with-evil
