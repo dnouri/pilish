@@ -9782,18 +9782,28 @@ Child sections and output footers have no file-navigation authority."
            (pilish--text-file-target-at-point
             (plist-get properties :markdown-code-span))))))))
 
-(defun pilish--link-url-at-point ()
-  "Return the URL destination of the Markdown link owning point, or nil.
-Authority matches `pilish--file-target-at-point': hot and cold tool blocks,
-conversation trees, and generated banner text never contribute URLs, and
-neither does any strict file target.  Only an owned
-inline link or image whose complete destination carries an explicit URL
-scheme qualifies; see `pilish--semantic-link-url' for the exact grammar and
-text derivation."
+(defun pilish--copy-link-value-at-point ()
+  "Return a link URL or shell path for copy after strict lookup failed.
+Motion can leave point on hidden markup before the first visible label
+character.  For copy only, step over a hidden run containing `[', never
+across a closing delimiter into another link.  Never retry plain text
+or tool resolution."
   (unless (or (pilish--target-lookup-suppressed-p)
               (pilish--tool-overlay-at-point)
               (pilish--cold-tool-block-at-point))
-    (plist-get (pilish--semantic-link-file-target-at-point) :url)))
+    (save-excursion
+      (when-let* (((eq (get-text-property (point) 'invisible) 'md-ts--markup))
+                  ((invisible-p (point)))
+                  (end (next-single-property-change (point) 'invisible))
+                  ((not (invisible-p end)))
+                  ((save-excursion (search-forward "[" end t)))
+                  ;; An empty link and the next opener can share a hidden run.
+                  ((not (save-excursion (re-search-forward "[])]" end t)))))
+        (goto-char end))
+      (let ((link (pilish--semantic-link-file-target-at-point)))
+        (if-let* ((target (plist-get link :target)))
+            (pilish--file-target-shell-path target)
+          (plist-get link :url))))))
 
 (defconst pilish--shell-execution-buffer-variables
   '(process-environment exec-path shell-file-name shell-command-switch
@@ -10185,18 +10195,12 @@ URL scheme — `https:', `file:', `mailto:' — copies that URL instead, with
 Markdown backslash escapes resolved and percent escapes verbatim.  The
 `kill-ring' value is unquoted literal text, not shell syntax."
   (interactive)
-  (if-let* ((target (pilish--file-target-at-point))
-            (path (pilish--file-target-shell-path target)))
-      (progn
-        (kill-new path)
-        (message "Pi: Copied %s"
-                 (pilish--escape-control-chars-for-display path)))
-    (if-let* ((url (pilish--link-url-at-point)))
-        (progn
-          (kill-new url)
-          (message "Pi: Copied %s"
-                   (pilish--escape-control-chars-for-display url)))
-      (user-error "No file at point"))))
+  (let ((value (or (when-let* ((target (pilish--file-target-at-point)))
+                     (pilish--file-target-shell-path target))
+                   (pilish--copy-link-value-at-point)
+                   (user-error "No file at point"))))
+    (kill-new value)
+    (message "Pi: Copied %s" (pilish--escape-control-chars-for-display value))))
 
 ;;;; Diff Overlay Highlighting
 
