@@ -335,6 +335,33 @@ Returns non-nil if the buffer is stable before TIMEOUT."
          pilish-test-poll-interval
          proc)))))
 
+(defmacro pilish-gui-test-with-x-clipboard (target bytes &rest body)
+  "Run BODY with a foreground xclip owner offering BYTES as TARGET on Xvfb."
+  (declare (indent 2) (debug t))
+  `(progn
+     (unless (getenv "PILISH_GUI_TEST_XVFB")
+       (ert-skip "Clipboard tests require --headless"))
+     (should (executable-find "xclip"))
+     (let* ((type ,target)
+            (owner (make-process
+                    :name "pilish-test-clipboard" :noquery t
+                    :command (list "xclip" "-quiet" "-selection" "clipboard"
+                                   "-t" (symbol-name type) "-i")
+                    :connection-type 'pipe :coding 'no-conversion
+                    :sentinel #'ignore)))
+       (unwind-protect
+           (progn
+             (process-send-string owner ,bytes)
+             (process-send-eof owner)
+             (should (pilish-test-wait-until
+                      (lambda ()
+                        (and (process-live-p owner)
+                             (seq-contains-p (gui-get-selection 'CLIPBOARD 'TARGETS)
+                                             type)))
+                      pilish-test-gui-timeout))
+             ,@body)
+         (when (process-live-p owner) (delete-process owner))))))
+
 ;;;; Sending Messages
 
 (defun pilish-gui-test-send (text &optional no-wait)

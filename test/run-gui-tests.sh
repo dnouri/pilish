@@ -198,7 +198,7 @@ set +e
 if [ "$HEADLESS" = "1" ]; then
     # GDK_BACKEND=x11 forces GTK/PGTK to use X11 instead of auto-detecting Wayland
     # </dev/null prevents "standard input is not a tty" error in CI
-    xvfb-run -a env GDK_BACKEND=x11 PATH="$PATH" \
+    xvfb-run -a env GDK_BACKEND=x11 PILISH_GUI_TEST_XVFB=1 PATH="$PATH" \
         "$EMACS_BIN" -Q -l "$RUNNER_FILE" </dev/null 2>&1
 else
     "$EMACS_BIN" -Q -l "$RUNNER_FILE" 2>&1

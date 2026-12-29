@@ -80,6 +80,7 @@
 (declare-function pilish-quit "pilish-input")
 (declare-function pilish-send "pilish-input")
 (declare-function pilish-attach-image "pilish-input")
+(declare-function pilish-yank "pilish-input")
 (declare-function pilish-abort "pilish-input")
 (declare-function pilish-previous-input "pilish-input")
 (declare-function pilish-next-input "pilish-input")
@@ -1267,6 +1268,7 @@ removing the instructional header that would otherwise appear."
 (defvar pilish-input-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-c") #'pilish-send)
+    (define-key map (kbd "C-y") #'pilish-yank)
     (define-key map (kbd "TAB") #'pilish-complete)
     (define-key map (kbd "C-c C-k") #'pilish-abort)
     (define-key map (kbd "C-c C-m") #'pilish-select-model)
