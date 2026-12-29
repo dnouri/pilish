@@ -263,10 +263,14 @@ output blocks]] for the available metadata.
 
 ** Attach and view images
 
-Press =C-c C-p a i= to attach one image.  Select a file or paste its
-path into the file prompt.  Attaching another image replaces the first,
-and =C-u= before the =i= clears it.  The header shows the attached name
-and size.
+In graphical Emacs, copy an image and press =C-y= in the input window.
+The header shows the attached name and size.  Your prompt text stays
+where it was.  If the clipboard also offers plain text, =C-y= pastes
+the text instead.
+
+To attach a file, press =C-c C-p a i=.  Select a file or paste its path
+into the file prompt.  A new attachment replaces the previous one.
+Press =C-u= before the =i= to clear it.
 
 Send the image with a nonempty ordinary prompt while Pi is idle and a
 vision-capable model is selected.  PNG, JPEG, GIF, and WebP images are
@@ -579,6 +583,10 @@ Chat buffer (motion state):
 | =?=       | transient menu                          |
 | =q=       | quit session                            |
 
+In the input buffer's insert state, =C-y= attaches a clipboard image
+when no plain text is available.  Otherwise it runs Evil's usual
+command, which copies characters from the line above by default.
+
 Input buffer (normal state):
 
 | Key   | Action             |
@@ -889,6 +897,7 @@ The main buffers:
 | =C-c C-k=                 | input, chat  | Abort current response or compaction        |
 | =C-c C-p=                 | input, chat  | Open the transient menu                     |
 | =C-c C-r=                 | input, chat  | Browse sessions                             |
+| =C-y=                     | input        | Yank text or attach a clipboard image       |
 | =C-c C-p a i=             | menu         | Attach or replace one prompt image          |
 | =C-u C-c C-p a i=         | menu         | Clear the attached prompt image             |
 | =M-p= / =M-n=             | input        | Prompt history (=C-↑= / =C-↓= also work)    |
@@ -1021,18 +1030,31 @@ highlighting, keeping long sessions fast.  Customize
 #+html: <a id="images"></a>
 ** Images
 
-*Prompt images* are read and materialized when attached, and sent as
-stored bytes without resizing or format conversion.  Image-bearing
-drafts can be sent only as direct prompts while Pi is idle.  They are
-not queued while Pi is busy, not used as steering messages, and not
-combined with slash commands.  A refusal preserves both the prompt
-text and the image.  The default source limit is 3 MiB
-(=pilish-prompt-image-max-bytes=).  Files are read by Emacs, so an
-Emacs-readable path may use a file-name handler such as TRAMP.  Pi
-receives the encoded bytes, never the path.  Remote reads depend on
-the configured handler and are not broadly tested.  Clipboard image
-extraction, automatic detection of paths typed into the prompt, and
-multiple attachments are unavailable.
+*Prompt images.* Pilish stores one image in the draft when you attach it.
+Pi receives those bytes, never a path.  The limit is 3 MiB by default
+(=pilish-prompt-image-max-bytes=).  Pilish does not resize the image.
+Files can use an Emacs file-name handler such as TRAMP.  Remote reads
+depend on the configured handler and are not broadly tested.  Typing a
+path into the prompt does not attach a file.
+
+Send an image with a nonempty ordinary prompt while Pi is idle.  Pilish
+does not queue images, send them as steering messages, or combine them
+with slash commands.  A refusal preserves both the text and the image.
+
+*Clipboard images.* In the input window, =C-y= (=pilish-yank=) uses your
+local desktop clipboard even in a remote session.  Plain text takes
+precedence over images.  HTML and lists of file URLs do not count as
+plain text.  A prefix argument, a terminal frame, or disabled clipboard
+integration bypasses image detection and runs the usual text command.
+If Pilish cannot read an offered image, it reports an error and keeps
+the draft instead of inserting an old kill.
+
+Pilish prefers PNG, JPEG, WebP, then GIF.  On X11 and Wayland it asks
+Emacs for the image first.  If necessary it runs =xclip= on X11 or
+=wl-paste= on Wayland.  On macOS Pilish uses =osascript= and AppKit.
+On Windows it uses Windows PowerShell.  When only a native bitmap is
+available, Pilish converts macOS TIFF or Windows bitmap data to PNG in
+memory.  The size limit applies to the resulting PNG.
 
 *Inline display:* image content in sent user turns and completed tool
 results renders inline in graphical Emacs and as a type-and-size
@@ -2198,7 +2220,9 @@ uv run --script test/support/fake_pi.py --scenario prompt-lifecycle
 ** Run GUI tests with a visible window
 
 The fake-backed GUI suite shows a window when a display is available
-and runs headless otherwise.  The script also accepts a test selector:
+and runs headless otherwise.  The clipboard test runs only under Xvfb
+and needs =xclip=, so it never replaces your desktop clipboard.  The
+script also accepts a test selector:
 
 #+begin_src bash
 ./test/run-gui-tests.sh pilish-gui-test-scroll-auto-when-at-end

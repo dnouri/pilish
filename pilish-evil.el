@@ -53,6 +53,10 @@
 ;;   ?       transient menu
 ;;   q       quit session
 ;;
+;; Input buffer (insert state):
+;;
+;;   C-y     attach a clipboard image, otherwise use Evil's C-y command
+;;
 ;; Input buffer (normal state):
 ;;
 ;;   RET     send
@@ -99,6 +103,7 @@
 ;; Evil was present at compile time.
 (require 'evil nil t)
 
+(defvar evil-insert-state-map)
 (declare-function evil-change-state "evil-core")
 (declare-function evil-define-key* "evil-core")
 (declare-function evil-set-initial-state "evil-core")
@@ -258,6 +263,12 @@ When APPEND is non-nil, move point to the end of the input buffer."
         (goto-char (point-max)))
       (pilish-evil--enter-input-state))))
 
+(defun pilish-evil-yank ()
+  "Attach a clipboard image or run Evil's insert-state text command.
+A prefix argument always goes to the original command."
+  (interactive)
+  (pilish--yank (keymap-lookup evil-insert-state-map "C-y" nil t)))
+
 (defun pilish-evil-close-input ()
   "Close the session input window and select the chat window."
   (interactive)
@@ -368,6 +379,8 @@ options `pilish-evil-chat-state',
     "g" #'pilish-browse-refresh
     "q" #'quit-window
     (kbd "RET") #'pilish-tree-browser-navigate)
+  (evil-define-key* 'insert pilish-input-mode-map
+    (kbd "C-y") #'pilish-evil-yank)
   (evil-define-key* 'normal pilish-input-mode-map
     (kbd "RET") #'pilish-send
     "q" #'pilish-evil-close-input

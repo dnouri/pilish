@@ -14,6 +14,7 @@
 
 (require 'ert)
 (require 'pilish)
+(require 'pilish-test-common)
 (when (require 'evil nil t)
   (require 'pilish-evil)
   ;; Requiring `pilish-evil' runs `pilish-evil-setup' at load time,
@@ -176,6 +177,53 @@ of the suite."
      (should (eq (lookup-key map (kbd "RET")) #'pilish-send))
      (should (eq (lookup-key map "q") #'pilish-evil-close-input))
      (should (eq (lookup-key map "?") #'pilish-menu)))))
+
+(ert-deftest pilish-evil-test-clipboard-yank-insert-only ()
+  "Insert C-y attaches an image or copies from above; normal C-y still scrolls."
+  (pilish-evil-test--with-evil
+   (pilish-evil-setup)
+   (save-window-excursion
+     (with-temp-buffer
+       (switch-to-buffer (current-buffer))
+       (pilish-input-mode)
+       (evil-local-mode 1)
+       (evil-insert-state)
+       (insert "Above\n")
+       (let ((window-system 'x) (select-enable-clipboard t)
+             (interprogram-paste-function #'ignore)
+             (targets [image/png])
+             (png (pilish-test--prompt-image-base64 'png)))
+         (cl-letf (((symbol-function 'gui-get-selection)
+                    (lambda (_selection type)
+                      (pcase type
+                        ('TARGETS targets)
+                        ('image/png (base64-decode-string png))))))
+           (execute-kbd-macro (kbd "C-y"))
+           (should (equal (buffer-string) "Above\n"))
+           (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) png))
+           (setq targets [UTF8_STRING image/png])
+           (execute-kbd-macro (kbd "C-y"))
+           (should (equal (buffer-string) "Above\nA"))
+           (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) png))))
+       (evil-normal-state)
+       (should (eq (key-binding (kbd "C-y")) #'evil-scroll-line-up))))))
+
+(ert-deftest pilish-evil-test-clipboard-yank-prefix ()
+  "An insert-state prefix still tells Evil how many characters to copy."
+  (pilish-evil-test--with-evil
+   (pilish-evil-setup)
+   (with-temp-buffer
+     (pilish-input-mode)
+     (evil-local-mode 1)
+     (evil-insert-state)
+     (insert "First\nSecond\n")
+     (let ((window-system 'x) (current-prefix-arg 2)
+           (this-command (key-binding (kbd "C-y"))))
+       (cl-letf (((symbol-function 'gui-get-selection)
+                  (lambda (&rest _) (ert-fail "Probed despite prefix"))))
+         (call-interactively this-command))
+       (should (eq this-command #'evil-copy-from-above))
+       (should (equal (buffer-string) "First\nSecond\nSe"))))))
 
 (ert-deftest pilish-evil-test-copy-file-path-first-visible-character ()
   "Motion onto the first displayed link character lets `w' copy its target."

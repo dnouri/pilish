@@ -34,6 +34,7 @@
 ;; Key entry points:
 ;;   `pilish-send'                  Send prompt (C-c C-c)
 ;;   `pilish-attach-image'          Attach one prompt image (menu C-c C-p a i)
+;;   `pilish-yank'                  Attach a clipboard image or yank text (C-y)
 ;;   `pilish-abort'                 Abort current operation (C-c C-k)
 ;;   `pilish-quit'                  Close session
 ;;   `pilish-previous-input'        History backward (M-p)
@@ -46,8 +47,11 @@
 
 ;;; Code:
 
+(require 'pilish-clipboard)
 (require 'pilish-render)
 (require 'ring)
+
+(declare-function delete-selection-pre-hook "delsel")
 
 ;;;; Input History (comint/eshell style)
 
@@ -348,26 +352,36 @@ markup visibility, mode identity, and keybindings.  Set
       pilish-prompt-image-max-bytes
     (* 3 1024 1024)))
 
-(defun pilish--sniff-prompt-image-mime-type (data)
-  "Return the supported MIME type sniffed from unibyte DATA, or nil."
-  (let ((length (length data)))
-    (cond
-     ((and (>= length 8)
-           (= (aref data 0) #x89)
-           (equal (substring data 1 8) "PNG\r\n\x1a\n"))
-      "image/png")
-     ((and (>= length 3)
-           (= (aref data 0) #xff)
-           (= (aref data 1) #xd8)
-           (= (aref data 2) #xff))
-      "image/jpeg")
-     ((and (>= length 6)
-           (member (substring data 0 6) '("GIF87a" "GIF89a")))
-      "image/gif")
-     ((and (>= length 12)
-           (equal (substring data 0 4) "RIFF")
-           (equal (substring data 8 12) "WEBP"))
-      "image/webp"))))
+(defconst pilish--prompt-image-formats
+  `((("image/png" "image/x-png" "public.png" "PNG")
+     "png" ,(rx string-start "\x89PNG\r\n\x1a\n"))
+    (("image/jpeg" "image/jpg" "public.jpeg" "JPEG" "JFIF")
+     "jpg" ,(rx string-start "\xff\xd8\xff"))
+    (("image/webp" "org.webmproject.webp" "WebP")
+     "webp" ,(rx string-start "RIFF" (= 4 anything) "WEBP"))
+    (("image/gif" "com.compuserve.gif" "GIF")
+     "gif" ,(rx string-start "GIF8" (or "7" "9") "a")))
+  "Prompt formats in clipboard preference order.
+Each entry has ((MIME . ALIASES) EXTENSION SIGNATURE-REGEXP).")
+
+(defun pilish--materialize-prompt-image (data limit &optional path expected)
+  "Make a draft image from unibyte DATA up to LIMIT bytes.
+Use PATH's basename for files.  For a clipboard image, verify the
+EXPECTED MIME type and name the image after its actual format."
+  (when (> (length data) limit)
+    (user-error "Prompt image exceeds the %s byte limit"
+                (file-size-human-readable limit 'iec " " "B")))
+  (let* ((case-fold-search nil)
+         (format (seq-find (lambda (entry) (string-match-p (nth 2 entry) data))
+                           pilish--prompt-image-formats))
+         (mime (caar format)))
+    (unless mime
+      (user-error "Unsupported prompt image format: %s" (or path "clipboard")))
+    (when (and expected (not (equal expected mime)))
+      (user-error "Clipboard offered %s but supplied %s" expected mime))
+    (pilish--make-prompt-image
+     :name (if path (file-name-nondirectory path) (concat "clipboard." (cadr format)))
+     :mime-type mime :byte-size (length data) :data (base64-encode-string data t))))
 
 (defun pilish--read-prompt-image (path)
   "Read and materialize supported prompt image PATH.
@@ -390,17 +404,40 @@ handlers, and is never handed to the Pi process as a path."
                      path nil 0
                      (and (< limit most-positive-fixnum) (1+ limit))))
                   (buffer-string))))
-      (when (> (length data) limit)
-        (user-error "Prompt image exceeds the %s byte limit"
-                    (file-size-human-readable limit 'iec " " "B")))
-      (let ((mime-type (pilish--sniff-prompt-image-mime-type data)))
-        (unless mime-type
-          (user-error "Unsupported prompt image format: %s" path))
-        (pilish--make-prompt-image
-         :name (file-name-nondirectory path)
-         :mime-type mime-type
-         :byte-size (length data)
-         :data (base64-encode-string data t))))))
+      (pilish--materialize-prompt-image data limit path))))
+
+(defun pilish--prompt-image-pending-p (chat)
+  "Return non-nil if CHAT awaits acceptance of an interactive prompt."
+  (and (buffer-live-p chat)
+       (with-current-buffer chat
+         (pilish--prompt-start-current-p pilish--prompt-wait))))
+
+(defun pilish--prompt-image-change-guard ()
+  "Return a check for permission to replace this draft's image.
+Clipboard helpers and file handlers can yield to prompt callbacks."
+  (let* ((input (current-buffer))
+         (chat (pilish--get-chat-buffer))
+         (pending (pilish--prompt-image-pending-p chat))
+         (image (pilish--get-prompt-image))
+         (tick (buffer-chars-modified-tick)))
+    (lambda ()
+      (when (or pending (pilish--prompt-image-pending-p chat))
+        (user-error "Cannot change prompt image while prompt acceptance is pending"))
+      (unless (and (eq (current-buffer) input)
+                   (derived-mode-p 'pilish-input-mode)
+                   (eq (pilish--get-chat-buffer) chat)
+                   (or (not chat)
+                       (and (buffer-live-p chat)
+                            (eq (buffer-local-value 'pilish--input-buffer chat) input)))
+                   (= tick (buffer-chars-modified-tick))
+                   (eq image (pilish--get-prompt-image)))
+        (user-error "Prompt draft changed while attaching an image")))))
+
+(defun pilish--attach-prompt-image (image guard)
+  "Install IMAGE after a final check with GUARD."
+  (funcall guard)
+  (pilish--set-prompt-image image)
+  (message "Pi: Attached image %s" (pilish--prompt-image-name image)))
 
 ;;;###autoload
 (defun pilish-attach-image (&optional clear)
@@ -412,21 +449,58 @@ replaces the previous draft image."
     (unless (buffer-live-p input-buffer)
       (user-error "No pi input buffer for this command"))
     (with-current-buffer input-buffer
-      (let ((chat-buf (pilish--get-chat-buffer)))
-        (when (and (buffer-live-p chat-buf)
-                   (with-current-buffer chat-buf
-                     (pilish--prompt-start-current-p pilish--prompt-wait)))
-          (user-error
-           "Cannot change prompt image while prompt acceptance is pending"))
+      (let ((guard (pilish--prompt-image-change-guard)))
+        (funcall guard)
         (if clear
             (progn
               (pilish--clear-prompt-image)
               (message "Pi: Prompt image cleared"))
-          (let* ((path (read-file-name "Attach prompt image: " nil nil t))
-                 (image (pilish--read-prompt-image path)))
-            (pilish--set-prompt-image image)
-            (message "Pi: Attached image %s"
-                     (pilish--prompt-image-name image))))))))
+          (let ((path (read-file-name "Attach prompt image: " nil nil t)))
+            (pilish--attach-prompt-image (pilish--read-prompt-image path) guard)))))))
+
+(defun pilish--yank-clipboard-image ()
+  "Attach an image from a clipboard without plain text."
+  (let* ((input (current-buffer))
+         (guard (pilish--prompt-image-change-guard))
+         (limit (pilish--prompt-image-byte-limit))
+         (image (pilish--clipboard-image-read
+                 (mapcar #'car pilish--prompt-image-formats) limit guard)))
+    (unless (eq input (current-buffer))
+      (user-error "Input buffer changed while reading the clipboard"))
+    (when image
+      (pilish--attach-prompt-image
+       (pilish--materialize-prompt-image (cdr image) limit nil (car image)) guard)
+      t)))
+
+(defun pilish--yank-text (command)
+  "Run the original text COMMAND with its prefix and command identity."
+  (setq this-original-command command)
+  (if (or (stringp command) (vectorp command))
+      (progn
+        (setq this-command command)
+        (execute-kbd-macro command (prefix-numeric-value current-prefix-arg)))
+    (setq this-command (or (command-remapping command) command))
+    (when (eq this-command #'pilish-yank) (setq this-command #'yank))
+    (when (bound-and-true-p delete-selection-mode) (delete-selection-pre-hook))
+    (call-interactively this-command)))
+
+(defun pilish--yank (&optional fallback)
+  "Attach a clipboard image or invoke FALLBACK, normally `yank'."
+  (unless (and (not current-prefix-arg) window-system
+               select-enable-clipboard interprogram-paste-function
+               (derived-mode-p 'pilish-input-mode)
+               (pilish--yank-clipboard-image))
+    (let ((parent (keymap-parent pilish-input-mode-map)))
+      (pilish--yank-text
+       (or fallback (and parent (keymap-lookup parent "C-y" nil t))
+           (keymap-lookup (current-global-map) "C-y" nil t) #'yank)))))
+
+(defun pilish-yank ()
+  "Attach a clipboard image to this prompt, or yank text as usual.
+Plain text takes precedence over images.  A prefix argument bypasses
+image detection and goes unchanged to the original yank command."
+  (interactive)
+  (pilish--yank))
 
 (defun pilish--model-supports-image-input-p (chat-buffer)
   "Return non-nil only when CHAT-BUFFER's model advertises image input."

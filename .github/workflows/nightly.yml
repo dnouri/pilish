@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Emacs
-        run: sudo apt-get update && sudo apt-get install -y emacs xvfb
+        run: sudo apt-get update && sudo apt-get install -y emacs xvfb xclip
       - name: Install tree-sitter grammars
         run: emacs --batch -Q -L . -l scripts/install-ts-grammars.el
       - name: Run fake-backed GUI tests

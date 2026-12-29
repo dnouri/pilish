@@ -64,6 +64,7 @@
 ;;     C-c C-k        Abort current operation
 ;;     C-c C-p        Open menu
 ;;     C-c C-r        Browse sessions
+;;     C-y            Yank text or attach a clipboard image
 ;;     M-p / M-n      History navigation
 ;;     M-r            Incremental prompt-history search
 ;;     C-r            Incremental search within the draft
@@ -100,8 +101,9 @@
 ;; Editor Features:
 ;;   - File reference (@): Type @ to search project files (respects .gitignore)
 ;;   - Path completion (Tab): Complete relative paths, ../, ~/, etc.
-;;   - Prompt image: Attach one content-sniffed raster image to a direct,
-;;     idle, non-slash prompt; the session header shows its name and size.
+;;   - Prompt image: Attach one content-sniffed raster image from a file or
+;;     the desktop clipboard to a direct, idle, non-slash prompt.  The session
+;;     header shows its name and size.
 ;;   - Message queuing: Submit text messages while agent is working:
 ;;       C-c C-c  queues follow-up (delivered after agent completes),
 ;;                or steers when `pilish-send-while-busy' is `steer'

@@ -3608,6 +3608,408 @@ Pi handles command expansion on the server side."
           (should-not (plist-member rpc-message :images)))
       (delete-process fake-proc))))
 
+(defmacro pilish-test--with-clipboard (targets read &rest body)
+  "Run BODY with graphical clipboard TARGETS and image reader READ."
+  (declare (indent 2) (debug t))
+  `(let* ((window-system 'x)
+          (select-enable-clipboard t)
+          (kill-ring (list "STALE KILL"))
+          (kill-ring-yank-pointer kill-ring)
+          (interprogram-paste-function (lambda () (ert-fail "Read clipboard text"))))
+     (cl-letf (((symbol-function 'gui-get-selection)
+                (lambda (selection data-type)
+                  (should (eq selection 'CLIPBOARD))
+                  (if (eq data-type 'TARGETS) ,targets
+                    (funcall ,read data-type))))
+               ((symbol-function 'gui-backend-selection-exists-p)
+                (lambda (selection)
+                  (should (eq selection 'CLIPBOARD))
+                  nil)))
+       ,@body)))
+
+(defun pilish-test--yank (&optional prefix)
+  "Invoke the current C-y binding with raw PREFIX."
+  (let* ((current-prefix-arg prefix)
+         (this-command (key-binding (kbd "C-y")))
+         (this-original-command this-command))
+    (call-interactively this-command)
+    this-command))
+
+(ert-deftest pilish-test-clipboard-yank-replaces-image-and-sends-exact-bytes ()
+  "C-y attaches a draft, not text, and C-c C-c sends the last image."
+  (pilish-test-with-rpc-session (chat input _proc commands)
+    (with-current-buffer chat
+      (setq pilish--state '(:model (:input ["text" "image"]))))
+    (with-current-buffer input
+      (buffer-enable-undo)
+      (insert "Describe this")
+      (goto-char 4)
+      (set-mark 8)
+      (set-buffer-modified-p nil)
+      (let ((gui--last-selected-text-clipboard "Earlier paste")
+            (gui--last-selection-timestamp-clipboard 123)
+            (next-selection-coding-system 'utf-8)
+            (undo (copy-tree buffer-undo-list)))
+        (dolist (case '((gif image/gif "image/gif" "clipboard.gif")
+                        (jpeg image/jpg "image/jpeg" "clipboard.jpg")
+                        (webp image/webp "image/webp" "clipboard.webp")
+                        (png image/png "image/png" "clipboard.png")))
+          (pcase-let* ((`(,kind ,target ,mime ,name) case)
+                       (data (pilish-test--prompt-image-base64 kind))
+                       (bytes (base64-decode-string data))
+                       (pilish-prompt-image-max-bytes (length bytes)))
+            (pilish-test--with-clipboard (vector 'text/html 'text/uri-list target)
+                (lambda (requested) (should (eq requested target)) bytes)
+              (pilish-test--yank)
+              (should (equal kill-ring '("STALE KILL")))
+              (should (eq kill-ring-yank-pointer kill-ring)))
+            (let ((image (pilish--get-prompt-image)))
+              (should (equal (pilish--prompt-image-name image) name))
+              (should (equal (pilish--prompt-image-data image) data))
+              (should (= (pilish--prompt-image-byte-size image) (length bytes)))
+              (should (equal (pilish--prompt-image-mime-type image) mime)))
+            (should (string-search name (pilish-test--input-header)))
+            (should (equal (buffer-string) "Describe this"))
+            (should (= (point) 4))
+            (should (= (mark t) 8))
+            (should-not (buffer-modified-p))
+            (should (equal buffer-undo-list undo))
+            (should (equal gui--last-selected-text-clipboard "Earlier paste"))
+            (should (= gui--last-selection-timestamp-clipboard 123))
+            (should (eq next-selection-coding-system 'utf-8))))
+        (should-not commands)
+        (call-interactively (key-binding (kbd "C-c C-c")))
+        (should (= (length commands) 1))
+        (should (equal (plist-get (car commands) :message) "Describe this"))
+        (should (equal (plist-get (car commands) :images)
+                       (vector (list :type "image"
+                                     :data (pilish-test--prompt-image-base64 'png)
+                                     :mimeType "image/png"))))))))
+
+(ert-deftest pilish-test-clipboard-yank-prefers-png-without-reading-text ()
+  "HTML and URI offers do not suppress a supported image."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (pilish-test--with-clipboard [text/uri-list image/gif image/jpeg text/html image/png]
+        (lambda (target)
+          (should (eq target 'image/png))
+          (base64-decode-string (pilish-test--prompt-image-base64 'png)))
+      (pilish-test--yank)
+      (should (equal (pilish--prompt-image-mime-type (pilish--get-prompt-image))
+                     "image/png")))))
+
+(ert-deftest pilish-test-clipboard-yank-text-and-mixed-offers ()
+  "Plain text wins even over images, without a speculative text read."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (dolist (targets '([UTF8_STRING] [STRING image/jpeg] [TEXT image/bmp]
+                       [image/png "text/plain;charset=UTF-8"] [text/plain]
+                       [text/uri-list text/html] []))
+      (erase-buffer)
+      (pilish-test--with-clipboard targets (lambda (_) (ert-fail "Read image"))
+        (let ((pastes 0)
+              (interprogram-cut-function nil))
+          (setq interprogram-paste-function
+                (lambda () (cl-incf pastes) "Plain text"))
+          (should (eq (pilish-test--yank) 'yank))
+          (should (= pastes 1))
+          (should (equal (buffer-string) "Plain text"))
+          (should-not (pilish--get-prompt-image)))))))
+
+(ert-deftest pilish-test-clipboard-native-selection-timeouts ()
+  "Native selection waits are bounded dynamically and restored after errors."
+  (let ((x-before (and (boundp 'x-selection-timeout)
+                       (list (symbol-value 'x-selection-timeout))))
+        (pgtk-selection-timeout 23)
+        observed)
+    (cl-letf (((symbol-function 'gui-get-selection)
+               (lambda (_selection _type)
+                 (setq observed (list x-selection-timeout pgtk-selection-timeout))
+                 (error "Stop after observing dynamic values"))))
+      (should-error (pilish--clipboard-selection 'TARGETS)))
+    (should (equal observed '(5000 5000)))
+    (if x-before
+        (should (= (symbol-value 'x-selection-timeout) (car x-before)))
+      (should-not (boundp 'x-selection-timeout)))
+    (should (= pgtk-selection-timeout 23))))
+
+(ert-deftest pilish-test-clipboard-yank-prefix-and-disabled-clipboard ()
+  "Bypass probing and pass the raw prefix once to the remapped command."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (use-local-map (copy-keymap (current-local-map)))
+    (define-key (current-local-map) [remap yank] #'pilish-test--text-command)
+    (let (invocations probes)
+      (cl-letf (((symbol-function 'pilish-test--text-command)
+                 (lambda (arg)
+                   (interactive "P")
+                   (push (list this-original-command this-command arg) invocations)))
+                ((symbol-function 'gui-get-selection)
+                 (lambda (&rest _) (push t probes) [UTF8_STRING])))
+        (dolist (case '((x t t (4)) (x t t -) (x t t 2) (x nil t nil)
+                        (x t nil nil) (nil t t nil)))
+          (pcase-let ((`(,display ,enabled ,paste ,prefix) case))
+            (let ((window-system display) (select-enable-clipboard enabled)
+                  (interprogram-paste-function (and paste #'ignore)))
+              (setq invocations nil)
+              (pilish-test--yank prefix)
+              (should (equal invocations `((yank pilish-test--text-command ,prefix))))
+              (should (eq (nth 2 (car invocations)) prefix)))))
+        (should-not probes)))))
+
+(ert-deftest pilish-test-clipboard-yank-keyboard-macros ()
+  "Global C-y string and vector macros retain ordinary prefix behavior."
+  (save-window-excursion
+    (dolist (macro (list "xy" [?x ?y]))
+      (dolist (keys (list (kbd "C-y") (kbd "C-u C-y") (kbd "C-3 C-y")))
+        (let ((original-global-map (current-global-map))
+              (global-map (make-sparse-keymap))
+              control)
+          (set-keymap-parent global-map original-global-map)
+          (define-key global-map (kbd "C-y") macro)
+          (unwind-protect
+              (progn
+                (use-global-map global-map)
+                (with-temp-buffer
+                  (switch-to-buffer (current-buffer))
+                  (text-mode)
+                  (execute-kbd-macro keys)
+                  (setq control (buffer-string)))
+                (with-temp-buffer
+                  (switch-to-buffer (current-buffer))
+                  (pilish-input-mode)
+                  (let ((select-enable-clipboard nil)
+                        (interprogram-paste-function #'ignore))
+                    (cl-letf (((symbol-function 'gui-get-selection)
+                               (lambda (&rest _)
+                                 (ert-fail "Probed clipboard during macro fallback"))))
+                      (execute-kbd-macro keys)
+                      (should (equal (buffer-string) control))))))
+            (use-global-map original-global-map)))))))
+
+(ert-deftest pilish-test-clipboard-yank-delete-selection-and-yank-pop ()
+  "Only a text yank replaces an active region and allows M-y to rotate."
+  (require 'delsel)
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (pilish-input-mode)
+      (let ((delete-selection-mode t) (transient-mark-mode t)
+            (targets [image/png]))
+        (add-hook 'pre-command-hook #'delete-selection-pre-hook nil t)
+        (insert "Selected")
+        (set-mark (point-min))
+        (pilish-test--with-clipboard targets
+            (lambda (_) (base64-decode-string (pilish-test--prompt-image-base64 'png)))
+          (execute-kbd-macro (kbd "C-y"))
+          (should (equal (buffer-string) "Selected"))
+          (should (use-region-p))
+          (should (pilish--get-prompt-image))
+          (setq targets [UTF8_STRING]
+                interprogram-paste-function (lambda () "Replacement"))
+          (let (yanks)
+            (add-hook 'post-command-hook
+                      (lambda ()
+                        (when (eq this-command 'yank) (push (buffer-string) yanks)))
+                      nil t)
+            (execute-kbd-macro (kbd "C-y M-y"))
+            (should (equal (nreverse yanks) '("Replacement" "STALE KILL")))))))))
+
+(ert-deftest pilish-test-clipboard-yank-errors-preserve-draft ()
+  "Unsupported, mismatched, invalid, and oversized offers never yank stale text."
+  (pilish-test-with-prompt-image-session (dir _chat input)
+    (with-current-buffer input
+      (insert "Keep this")
+      (pilish-test--attach-image
+       (pilish-test--write-prompt-image (expand-file-name "keep.gif" dir) 'gif))
+      (let* ((previous (pilish--get-prompt-image))
+             (bytes (base64-decode-string (pilish-test--prompt-image-base64 'png))))
+        (dolist (case `(([image/bmp] nil) ([PIXMAP] nil) ([BITMAP] nil)
+                        ([image/png] "wrong") ([image/jpeg] ,bytes)
+                        ([image/png] ,(concat bytes "!"))))
+          (let ((pilish-prompt-image-max-bytes (length bytes)))
+            (pilish-test--with-clipboard (car case) (lambda (_) (cadr case))
+              (should-error (pilish-test--yank) :type 'user-error)
+              (should (eq (pilish--get-prompt-image) previous))
+              (should (equal (buffer-string) "Keep this")))))))))
+
+(ert-deftest pilish-test-clipboard-yank-prompt-preflight ()
+  "Pending prompt acceptance prevents an image read but not text editing."
+  (pilish-test-with-rpc-session (_chat input _proc _commands)
+    (with-current-buffer input
+      (insert "Sending")
+      (pilish-send)
+      (let ((targets [image/png]) read-image)
+        (pilish-test--with-clipboard targets (lambda (_) (setq read-image t))
+          (should-error (pilish-test--yank) :type 'user-error)
+          (should-not read-image)
+          (should-not (pilish--get-prompt-image))
+          (setq targets [UTF8_STRING]
+                interprogram-paste-function (lambda () "New draft"))
+          (pilish-test--yank)
+          (should (equal (buffer-string) "New draft")))))))
+
+(ert-deftest pilish-test-clipboard-yank-empty-targets-with-owner ()
+  "Owner-present empty metadata cannot authorize stale kill-ring text."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (insert "Keep draft")
+    (pilish-test--with-clipboard [] #'ignore
+      (setq interprogram-paste-function #'ignore)
+      (cl-letf (((symbol-function 'gui-backend-selection-exists-p)
+                 (lambda (selection)
+                   (should (eq selection 'CLIPBOARD))
+                   t))
+                ((symbol-function 'pilish--clipboard-run)
+                 (lambda (&rest _)
+                   (user-error "Clipboard metadata conversion failed"))))
+        (should-error (pilish-test--yank) :type 'user-error)
+        (should (equal (buffer-string) "Keep draft"))
+        (should-not (pilish--get-prompt-image))))))
+
+(ert-deftest pilish-test-clipboard-yank-rechecks-draft-and-owner ()
+  "Changed metadata, an unreadable timestamp, or a new draft aborts attachment."
+  (dolist (change '(targets timestamp unreadable-timestamp draft pending))
+    (pilish-test-with-prompt-image-session (dir chat input)
+      (with-current-buffer input
+        (let ((file (pilish-test--write-prompt-image (expand-file-name "new.gif" dir) 'gif))
+              (targets [TIMESTAMP image/png]) (stamp 10))
+          (pilish-test--with-clipboard targets
+              (lambda (type)
+                (if (eq type 'TIMESTAMP)
+                    (unless (eq change 'unreadable-timestamp) stamp)
+                  (pcase change
+                    ('targets (setq targets [UTF8_STRING]))
+                    ('timestamp (cl-incf stamp))
+                    ('draft (pilish-test--attach-image file))
+                    ('pending (with-current-buffer chat (pilish--begin-prompt-start-wait))))
+                  (base64-decode-string (pilish-test--prompt-image-base64 'png))))
+            (should-error (pilish-test--yank) :type 'user-error)
+            (should (string-empty-p (buffer-string)))
+            (if (eq change 'draft)
+                (should (equal (pilish--prompt-image-name (pilish--get-prompt-image)) "new.gif"))
+              (should-not (pilish--get-prompt-image)))))))))
+
+(ert-deftest pilish-test-clipboard-yank-inspection-and-fetch-failures ()
+  "No helper after an inspection or image read failure means no paste."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (let ((exec-path nil))
+      (dolist (failure '(inspection read))
+        (pilish-test--with-clipboard
+            (if (eq failure 'inspection) (error "Unavailable") [image/png])
+            (lambda (_) nil)
+          (should-error (pilish-test--yank) :type 'user-error)
+          (should (string-empty-p (buffer-string)))
+          (should-not (pilish--get-prompt-image)))))))
+
+(ert-deftest pilish-test-clipboard-yank-linux-helper ()
+  "Fall back on the same display and request only the chosen image target."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (dolist (backend '("x11" "wayland"))
+      (let ((process-environment (copy-sequence process-environment))
+            (data (pilish-test--prompt-image-base64 'png))
+            requests)
+        (setenv "WAYLAND_DISPLAY" "wayland-0")
+        (setenv "GDK_BACKEND" backend)
+        (pilish-test--with-clipboard (error "No native support") #'ignore
+          (setq window-system 'pgtk)
+          (cl-letf (((symbol-function 'pilish--clipboard-run)
+                     (lambda (command _limit)
+                       (push command requests)
+                       (if (member "image/png" command)
+                           (base64-decode-string data)
+                         "text/html\nimage/png\n"))))
+            (pilish-test--yank)
+            (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) data))
+            (should (member (if (equal backend "x11")
+                                '("xclip" "-selection" "clipboard" "-t" "image/png" "-o")
+                              '("wl-paste" "--type" "image/png" "--no-newline"))
+                            requests))
+            (should (seq-every-p (lambda (request)
+                                   (equal (car request) (if (equal backend "x11")
+                                                            "xclip" "wl-paste")))
+                                 requests))))))))
+
+(ert-deftest pilish-test-clipboard-yank-desktop-formats ()
+  "Mac and Windows requests carry the observed version and selected type."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (dolist (case '((ns "public.png" "public.tiff" png :false)
+                    (ns "public.tiff" "public.html" png t)
+                    (w32 "JPEG" "Bitmap" jpeg :false)
+                    (w32 "DeviceIndependentBitmap" "HTML Format" png t)
+                    (ns "public.utf8-plain-text" "public.tiff" nil nil)
+                    (w32 "UnicodeText" "PNG" nil nil)))
+      (pcase-let* ((`(,display ,preferred ,other ,kind ,bitmap) case)
+                   (window-system display)
+                   (select-enable-clipboard t)
+                   (data (and kind (pilish-test--prompt-image-base64 kind)))
+                   (interprogram-paste-function (lambda () "Plain text"))
+                   (kill-ring nil) (kill-ring-yank-pointer nil)
+                   (requests nil))
+        (erase-buffer)
+        (pilish--clear-prompt-image)
+        (cl-letf (((symbol-function 'pilish--clipboard-run)
+                   (lambda (command _limit)
+                     (let ((request (json-parse-string (getenv "PILISH_CLIPBOARD_REQUEST")
+                                                       :object-type 'plist)))
+                       (if (not request) (json-serialize (vector 42 other preferred))
+                         (push (list (car command) request) requests)
+                         (base64-decode-string data))))))
+          (pilish-test--yank)
+          (if kind
+              (progn
+                (should (equal requests
+                               `((,(if (eq display 'ns) "/usr/bin/osascript" "powershell.exe")
+                                  (:version 42 :type ,preferred :bitmap ,bitmap)))))
+                (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) data)))
+            (should-not requests)
+            (should (equal (buffer-string) "Plain text"))))))))
+
+(ert-deftest pilish-test-clipboard-yank-helper-limits-and-cleanup ()
+  "A helper stays local, keeps stderr separate, and cannot outlive the command."
+  (with-temp-buffer
+    (pilish-input-mode)
+    (let* ((python (pilish-test-python-executable))
+           (start (symbol-function 'make-process))
+           (png (pilish-test--prompt-image-base64 'png))
+           (delete-exited-processes nil)
+           (emit (format (concat "import base64,sys; sys.stderr.write('warning'); "
+                                 "sys.stdout.buffer.write(base64.b64decode('%s'))") png))
+           (pilish-prompt-image-max-bytes (length (base64-decode-string png)))
+           (default-directory "/ssh:unreachable:/remote/"))
+      (dolist (case '(ok overflow failure timeout quit))
+        (let ((pilish--clipboard-timeout (if (eq case 'timeout) 0.02 5))
+              (script (pcase case
+                        ('ok emit) ('overflow (concat emit "; sys.stdout.buffer.write(b'!')"))
+                        ('failure (concat emit "; sys.exit(1)"))
+                        (_ "import time; time.sleep(20)")))
+              child stderr directory)
+          (pilish-test--with-clipboard [image/png] #'ignore
+            (cl-letf (((symbol-function 'make-process)
+                       (lambda (&rest args)
+                         (setq directory default-directory
+                               stderr (plist-get args :stderr)
+                               child (apply start (plist-put args :command
+                                                            (list python "-c" script))))
+                         (when (eq case 'quit)
+                           (run-at-time 0 nil (lambda () (setq quit-flag t))))
+                         child)))
+              (pcase case
+                ('ok (pilish-test--yank))
+                ('quit (should (condition-case nil (progn (pilish-test--yank) nil) (quit t))))
+                (_ (should-error (pilish-test--yank) :type 'user-error)))
+              (should child)
+              (should-not (file-remote-p directory))
+              (should-not (process-live-p child))
+              (should-not (process-live-p stderr))
+              (should-not (memq child (process-list)))
+              (should-not (memq stderr (process-list)))
+              (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) png))
+              (should (string-empty-p (buffer-string))))))))))
+
 (ert-deftest pilish-test-prompt-image-png-end-to-end ()
   "Menu attach-image entry content-sniffs a misleadingly named PNG for exact RPC content."
   (pilish-test-with-prompt-image-session (dir chat-buf input-buf)

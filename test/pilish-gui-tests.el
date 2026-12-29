@@ -944,6 +944,60 @@ line between the live windows."
                              (insert-file-contents-literally file) (buffer-string)) bytes)))
         (when (buffer-live-p help) (kill-buffer help))))))
 
+(ert-deftest pilish-gui-test-clipboard-image-yank-and-send ()
+  "C-y attaches a real X clipboard image, C-c C-c sends it, and text still yanks."
+  (pilish-gui-test-with-fresh-session
+    (:backend fake :fake-scenario "prompt-lifecycle")
+    (let* ((chat (plist-get pilish-gui-test--session :chat-buffer))
+           (prompt "Describe the pixel")
+           (data (pilish-test--prompt-image-base64 'png))
+           (stale "Stale kill ring entry: never send this")
+           (kill-ring (list stale))
+           (kill-ring-yank-pointer kill-ring)
+           (pilish-gui-test--large-trace nil))
+      (select-window (pilish-gui-test-input-window))
+      (should (pilish-test-wait-until
+               (lambda () (pilish--model-supports-image-input-p chat))
+               pilish-test-gui-timeout))
+      (execute-kbd-macro prompt)
+      (pilish-gui-test-with-x-clipboard 'image/png (base64-decode-string data)
+        (let ((before (point)))
+          (pilish-gui-test--large-command (kbd "C-y") 'pilish-yank)
+          (should (= (point) before)))
+        (should (equal (buffer-string) prompt))
+        (should (equal kill-ring (list stale)))
+        (should (equal (pilish--prompt-image-data (pilish--get-prompt-image)) data))
+        (let ((header (with-selected-window (pilish-gui-test-chat-window)
+                        (format-mode-line header-line-format))))
+          (should (string-search "clipboard.png" header))
+          (pilish-gui-test--large-evidence
+           "clipboard-image-attached"
+           (list :window-system window-system :gdk-backend (getenv "GDK_BACKEND")
+                 :display (getenv "DISPLAY") :commands pilish-gui-test--large-trace
+                 :draft (buffer-string) :kill-ring kill-ring :header header)))
+        (pilish-gui-test--large-command (kbd "C-c C-c") 'pilish-send)
+        (should (pilish-gui-test-wait-for-idle))
+        (should (pilish-gui-test-chat-contains (concat "Fake reply for: " prompt)))
+        (should-not (pilish--get-prompt-image))
+        (should (string-empty-p (buffer-string)))
+        (let* ((file (pilish-session-file chat))
+               (entries (plist-get (pilish-jsonl-read-file file) :entries))
+               (user (seq-find (lambda (entry)
+                                 (equal (plist-get (plist-get entry :message) :role) "user"))
+                               entries))
+               (content (plist-get (plist-get user :message) :content)))
+          (should (equal content (vector (list :type "text" :text prompt)
+                                         (list :type "image" :data data :mimeType "image/png"))))
+          (pilish-gui-test--large-evidence
+           "clipboard-image-sent" (list :commands pilish-gui-test--large-trace
+                                        :saved-content content :draft (buffer-string)))))
+      (pilish-gui-test-with-x-clipboard 'UTF8_STRING "Real clipboard text"
+        (execute-kbd-macro (kbd "C-y"))
+        (should (equal (buffer-string) "Real clipboard text"))
+        (should-not (pilish--get-prompt-image))
+        (pilish-gui-test--large-evidence
+         "clipboard-text-yanked" (list :key "C-y" :draft (buffer-string)))))))
+
 (ert-deftest pilish-gui-test-send-waits-for-turn-start ()
   "Regression for issue #303: send waits until the submitted turn starts.
 With a pre-start delay between the prompt ack and `agent_start', the
